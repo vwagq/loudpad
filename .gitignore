@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.log
+
+# Локальные данные LoudPad при запуске из исходников
+/pads.json
+/pads.json.tmp
+/sounds/*
+!/sounds/.gitkeep
+
+# Артефакты сборки (установщик и портативная сборка публикуются в GitHub Releases)
+/build/
+/dist/
+
+# Крупные сторонние бинарники: ffmpeg скачивается скриптом packaging\build.ps1
+/packaging/ffmpeg/ffmpeg.exe
+# Кэш сборки (локальный Inno Setup, архивы, временные файлы)
+/packaging/cache/
+
+# IDE / ОС
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

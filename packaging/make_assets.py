@@ -14,11 +14,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ASSETS = os.path.join(HERE, "assets")
 FONTS = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
 
-GREEN = (61, 220, 132)
-GREEN_LIGHT = (84, 238, 154)
-DARK = (15, 26, 20)
-BG_TOP = (13, 19, 29)
-BG_BOTTOM = (17, 27, 41)
+GREEN = (199, 242, 78)
+GREEN_LIGHT = (219, 255, 110)
+DARK = (10, 16, 22)
+BG_TOP = (10, 15, 21)
+BG_BOTTOM = (16, 27, 40)
 
 
 def font(name: str, size: int) -> ImageFont.FreeTypeFont:
@@ -30,7 +30,7 @@ def font(name: str, size: int) -> ImageFont.FreeTypeFont:
 
 
 def make_logo(size: int) -> Image.Image:
-    """Зелёный скруглённый квадрат с буквой L — как иконка в самом приложении."""
+    """Лаймовый скруглённый квадрат с буквой L — как логотип в самом приложении."""
     scale = 4
     big = size * scale
     img = Image.new("RGBA", (big, big), (0, 0, 0, 0))
@@ -95,7 +95,7 @@ def make_wizard_image() -> None:
     # мягкое зелёное свечение вверху
     glow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     gd = ImageDraw.Draw(glow)
-    gd.ellipse((w // 2 - 95, -85, w // 2 + 95, 105), fill=(61, 220, 132, 70))
+    gd.ellipse((w // 2 - 95, -85, w // 2 + 95, 105), fill=(199, 242, 78, 70))
     glow = glow.filter(ImageFilter.GaussianBlur(34))
     img = Image.alpha_composite(img, glow)
     draw = ImageDraw.Draw(img)
@@ -106,8 +106,8 @@ def make_wizard_image() -> None:
     f_title = font("segoeuib.ttf", 25)
     f_sub = font("segoeui.ttf", 10)
     f_small = font("segoeui.ttf", 8)
-    draw.text((w / 2, 146), "LoudPad", font=f_title, fill=(240, 246, 255), anchor="mm")
-    draw.text((w / 2, 168), "звуковая панель", font=f_sub, fill=(159, 176, 201), anchor="mm")
+    draw.text((w / 2, 146), "LoudPad", font=f_title, fill=(241, 245, 249), anchor="mm")
+    draw.text((w / 2, 168), "звуковая панель", font=f_sub, fill=(143, 160, 179), anchor="mm")
 
     # эквалайзер
     bars = [10, 22, 34, 18, 44, 28, 14, 30, 20, 12]
@@ -118,12 +118,12 @@ def make_wizard_image() -> None:
     for i, bh in enumerate(bars):
         x = x0 + i * (bw + gap)
         alpha = 255 if i % 2 == 0 else 190
-        color = GREEN + (alpha,) if i % 2 == 0 else (61, 160, 132, alpha)
+        color = GREEN + (alpha,) if i % 2 == 0 else (112, 168, 96, alpha)
         draw.rounded_rectangle((x, base_y - bh, x + bw, base_y), radius=3, fill=color)
-    draw.line([(x0, base_y + 7), (x0 + total, base_y + 7)], fill=(44, 58, 80, 255), width=1)
+    draw.line([(x0, base_y + 7), (x0 + total, base_y + 7)], fill=(40, 57, 74, 255), width=1)
 
     draw.text((w / 2, 268), "звуки в микрофон", font=f_sub, fill=(200, 213, 232), anchor="mm")
-    draw.text((w / 2, 286), "для игр, Discord и Telegram", font=f_small, fill=(110, 126, 150), anchor="mm")
+    draw.text((w / 2, 286), "для игр, Discord и Telegram", font=f_small, fill=(100, 117, 136), anchor="mm")
 
     out = os.path.join(ASSETS, "wizard.bmp")
     img.convert("RGB").save(out, format="BMP")

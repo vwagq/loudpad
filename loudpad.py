@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import ctypes
 import json
+import math
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -20,33 +22,42 @@ import time
 import traceback
 import uuid
 from ctypes import wintypes
+from string import Template
 
 import numpy as np
 import sounddevice as sd
 import soundfile as sf
 from PyQt6.QtCore import (
     QAbstractNativeEventFilter,
+    QEvent,
     QObject,
+    QPointF,
     QRectF,
     Qt,
     QTimer,
+    QUrl,
     pyqtSignal,
 )
 from PyQt6.QtGui import (
+    QBrush,
     QColor,
+    QDesktopServices,
     QFont,
     QFontMetrics,
     QIcon,
     QKeySequence,
+    QLinearGradient,
     QPainter,
     QPainterPath,
     QPalette,
     QPen,
     QPixmap,
+    QRadialGradient,
 )
 from PyQt6.QtWidgets import (
     QAbstractButton,
     QApplication,
+    QButtonGroup,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -70,7 +81,7 @@ from PyQt6.QtWidgets import (
 # --------------------------------------------------------------------------
 
 APP_NAME = "LoudPad"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 
 
 def _resolve_app_dir() -> str:
@@ -471,13 +482,6 @@ def _find_virtual_capture_endpoint(output_name: str):
         if _is_virtual_name(name):
             return eid, name
     return None, None
-
-STATUS_COLORS = {
-    "info": "#9fb0c9",
-    "ok": "#8fe6b6",
-    "warn": "#ffd479",
-    "error": "#ff9a9a",
-}
 
 AUDIO_FILTER = (
     "Аудиофайлы (*.wav *.mp3 *.ogg *.flac *.m4a *.aac *.wma *.opus *.aif *.aiff);;"
@@ -1001,8 +1005,840 @@ class HotkeyFilter(QAbstractNativeEventFilter):
         return False, 0
 
 
+# --------------------------------------------------------------------------
+# Оформление: палитры, темы, QSS
+# --------------------------------------------------------------------------
+
+GITHUB_PROFILE_URL = "https://github.com/vwagq"
+GITHUB_REPO_URL = "https://github.com/vwagq/loudpad"
+AUTHOR_FOOTER_TEXT = "Автор: vwagq  ·  github.com/vwagq"
+
+_THEME_ORDER = ("dark", "light", "system", "winter")
+_THEME_LABELS = {
+    "dark": "Тёмная",
+    "light": "Светлая",
+    "system": "Системная",
+    "winter": "❄ Зимняя",
+}
+
+
+def _hex_rgb(color: str) -> tuple[int, int, int]:
+    s = color.strip().lstrip("#")
+    if len(s) == 3:
+        s = "".join(ch * 2 for ch in s)
+    return int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)
+
+
+def _blend(c1: str, c2: str, t: float) -> str:
+    """Смешивает два цвета: t=0 → c1, t=1 → c2."""
+    r1, g1, b1 = _hex_rgb(c1)
+    r2, g2, b2 = _hex_rgb(c2)
+    t = max(0.0, min(1.0, t))
+    r = int(round(r1 + (r2 - r1) * t))
+    g = int(round(g1 + (g2 - g1) * t))
+    b = int(round(b1 + (b2 - b1) * t))
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
+# Палитра в духе vwagq clicker: глубокий графит, карточки и лаймовый акцент.
+_DARK_RAW = {
+    "key": "dark",
+    "winter": False,
+    "bg": "#0a0f15",
+    "card": "#121a23",
+    "card_border": "#223141",
+    "inset": "#0b121a",
+    "pill": "#0d151e",
+    "pill_border": "#283849",
+    "stroke": "#3a536b",
+    "divider": "#1c2a38",
+    "hover": "#182531",
+    "pressed": "#0b131c",
+    "text": "#f1f5f9",
+    "text_dim": "#8fa0b3",
+    "text_faint": "#647588",
+    "on_accent": "#0a1016",
+    "accent": "#c7f24e",
+    "accent_top": "#dbff6e",
+    "accent_hover": "#d5fa6c",
+    "accent_pressed": "#b1e23e",
+    "accent_text": "#c7f24e",
+    "coral": "#ff6471",
+    "coral_top": "#ff8a94",
+    "coral_pressed": "#e84f5d",
+    "amber": "#ffc457",
+    "amber_top": "#ffd98a",
+    "ok": "#c7f24e",
+    "info": "#9fb2c8",
+    "warn": "#ffc457",
+    "error": "#ff7b87",
+    "menu_bg": "#111922",
+    "author": "#3c4b5e",
+    "slider_track": "#243543",
+    "slider_ring": "#0a0f15",
+    "check_color": "#0a1016",
+    "arrow_color": "#8fa0b3",
+    "logo_top": "#dbff6e",
+    "logo_bottom": "#c7f24e",
+    "logo_icon": "#0a1016",
+    "shadow_rgba": (0, 0, 0, 60),
+    "pad_bg": "#121a23",
+    "pad_bg_hover": "#18242f",
+    "pad_bg_down": "#0d151e",
+    "pad_border": "#243547",
+    "pad_border_hover": "#c7f24e",
+    "pad_text": "#f1f5f9",
+    "pad_hotkey_bg": "#1b2a38",
+    "pad_hotkey_text": "#a9bbcf",
+    "pad_loop": "#7d93a8",
+    "pad_play_bg": "#16281f",
+    "pad_play_border": "#c7f24e",
+    "pad_play_text": "#f4ffe0",
+    "pad_play_bar": "#c7f24e",
+    "pad_play_bar_alpha": 170,
+    "pad_play_hotkey_bg": "#233c28",
+    "pad_play_hotkey_text": "#dcff9c",
+    "pad_play_loop": "#c7f24e",
+    "pad_capture_bg": "#2c2717",
+    "pad_capture_border": "#ffc457",
+    "pad_capture_text": "#ffe6ad",
+    "pad_missing_bg": "#2a161c",
+    "pad_missing_bg_hover": "#351b23",
+    "pad_missing_border": "#a85d68",
+    "pad_missing_text": "#ffb3bd",
+    "pad_missing_sub": "#d98b95",
+    "empty_bg": "#0d141c",
+    "empty_bg_hover": "#131e28",
+    "empty_border": "#2b3d4f",
+    "empty_border_hover": "#5d7a94",
+    "empty_plus": "#5f7690",
+    "empty_plus_hover": "#c7f24e",
+    "empty_text": "#586c82",
+    "empty_text_hover": "#9fb2c8",
+}
+
+_LIGHT_RAW = {
+    "key": "light",
+    "winter": False,
+    "bg": "#eef2f6",
+    "card": "#ffffff",
+    "card_border": "#d6e0ea",
+    "inset": "#f5f8fb",
+    "pill": "#ffffff",
+    "pill_border": "#cbd7e3",
+    "stroke": "#a9bccf",
+    "divider": "#e3eaf1",
+    "hover": "#eaf0f6",
+    "pressed": "#dde6ef",
+    "text": "#0f1a26",
+    "text_dim": "#4f6278",
+    "text_faint": "#7d91a7",
+    "on_accent": "#0a1016",
+    "accent": "#c7f24e",
+    "accent_top": "#dbff6e",
+    "accent_hover": "#d5fa6c",
+    "accent_pressed": "#b1e23e",
+    "accent_text": "#3f6b00",
+    "coral": "#e04a56",
+    "coral_top": "#ef6b76",
+    "coral_pressed": "#c93c48",
+    "amber": "#b96a00",
+    "amber_top": "#d98a12",
+    "ok": "#2f7d32",
+    "info": "#4f6278",
+    "warn": "#a35f00",
+    "error": "#c5303d",
+    "menu_bg": "#ffffff",
+    "author": "#a3b3c4",
+    "slider_track": "#d9e3ec",
+    "slider_ring": "#ffffff",
+    "check_color": "#0a1016",
+    "arrow_color": "#4f6278",
+    "logo_top": "#dbff6e",
+    "logo_bottom": "#c7f24e",
+    "logo_icon": "#0a1016",
+    "shadow_rgba": (20, 40, 70, 26),
+    "pad_bg": "#ffffff",
+    "pad_bg_hover": "#f7fafd",
+    "pad_bg_down": "#edf3f8",
+    "pad_border": "#d6e0ea",
+    "pad_border_hover": "#7b9a1f",
+    "pad_text": "#0f1a26",
+    "pad_hotkey_bg": "#edf2f7",
+    "pad_hotkey_text": "#4f6278",
+    "pad_loop": "#6a8098",
+    "pad_play_bg": "#f0fad8",
+    "pad_play_border": "#7da81e",
+    "pad_play_text": "#1d3a00",
+    "pad_play_bar": "#8fbf22",
+    "pad_play_bar_alpha": 200,
+    "pad_play_hotkey_bg": "#dff2b8",
+    "pad_play_hotkey_text": "#2f5200",
+    "pad_play_loop": "#4d7c00",
+    "pad_capture_bg": "#fff4d6",
+    "pad_capture_border": "#d99a12",
+    "pad_capture_text": "#6a4600",
+    "pad_missing_bg": "#fdecee",
+    "pad_missing_bg_hover": "#fbe0e3",
+    "pad_missing_border": "#dd8a93",
+    "pad_missing_text": "#9b2c37",
+    "pad_missing_sub": "#b45862",
+    "empty_bg": "#f5f8fb",
+    "empty_bg_hover": "#ffffff",
+    "empty_border": "#c6d3e0",
+    "empty_border_hover": "#7b9a1f",
+    "empty_plus": "#8299b0",
+    "empty_plus_hover": "#4d7c00",
+    "empty_text": "#8299b0",
+    "empty_text_hover": "#4f6278",
+}
+
+_WINTER_RAW = {
+    "key": "winter",
+    "winter": True,
+    "bg": "#07121f",
+    "card": "#0e2134",
+    "card_border": "#2b5273",
+    "inset": "#0a1a2b",
+    "pill": "#0c1e31",
+    "pill_border": "#2a4f6f",
+    "stroke": "#3f6f92",
+    "divider": "#1b3b57",
+    "hover": "#153450",
+    "pressed": "#0a1b2e",
+    "text": "#eef8ff",
+    "text_dim": "#9abdd8",
+    "text_faint": "#6b93b2",
+    "on_accent": "#05131f",
+    "accent": "#8fe6ff",
+    "accent_top": "#c6f4ff",
+    "accent_hover": "#a9edff",
+    "accent_pressed": "#66cdee",
+    "accent_text": "#9feaff",
+    "coral": "#ff7b8a",
+    "coral_top": "#ffa0ab",
+    "coral_pressed": "#e55f70",
+    "amber": "#ffd27a",
+    "amber_top": "#ffe3a8",
+    "ok": "#9feaff",
+    "info": "#9abdd8",
+    "warn": "#ffd27a",
+    "error": "#ff8a98",
+    "menu_bg": "#0d2033",
+    "author": "#3b5f7d",
+    "slider_track": "#1f4261",
+    "slider_ring": "#07121f",
+    "check_color": "#05131f",
+    "arrow_color": "#9abdd8",
+    "logo_top": "#c6f4ff",
+    "logo_bottom": "#8fe6ff",
+    "logo_icon": "#05131f",
+    "shadow_rgba": (0, 8, 20, 90),
+    "pad_bg": "#10273d",
+    "pad_bg_hover": "#163553",
+    "pad_bg_down": "#0b1e31",
+    "pad_border": "#3a6b8f",
+    "pad_border_hover": "#c6f4ff",
+    "pad_text": "#f0fbff",
+    "pad_hotkey_bg": "#1b3f5e",
+    "pad_hotkey_text": "#bfe2f8",
+    "pad_loop": "#8fb9d8",
+    "pad_play_bg": "#123e52",
+    "pad_play_border": "#8fe6ff",
+    "pad_play_text": "#effdff",
+    "pad_play_bar": "#8fe6ff",
+    "pad_play_bar_alpha": 190,
+    "pad_play_hotkey_bg": "#1b5570",
+    "pad_play_hotkey_text": "#d6f7ff",
+    "pad_play_loop": "#c6f4ff",
+    "pad_capture_bg": "#3a3420",
+    "pad_capture_border": "#ffd27a",
+    "pad_capture_text": "#fff0c9",
+    "pad_missing_bg": "#3a2230",
+    "pad_missing_bg_hover": "#472a3a",
+    "pad_missing_border": "#c8808f",
+    "pad_missing_text": "#ffc5cf",
+    "pad_missing_sub": "#e3a0ad",
+    "empty_bg": "#0b1e32",
+    "empty_bg_hover": "#12304b",
+    "empty_border": "#35648a",
+    "empty_border_hover": "#9feaff",
+    "empty_plus": "#7fb2d4",
+    "empty_plus_hover": "#c6f4ff",
+    "empty_text": "#6f9cbd",
+    "empty_text_hover": "#b4d8f0",
+}
+
+
+def _finalize_theme(raw: dict) -> dict:
+    p = dict(raw)
+    card = p["card"]
+    p["amber_soft"] = _blend(card, p["amber"], 0.13)
+    p["amber_soft_hover"] = _blend(card, p["amber"], 0.20)
+    p["amber_border"] = _blend(card, p["amber"], 0.46)
+    p["coral_soft"] = _blend(card, p["coral"], 0.15)
+    p["accent_soft"] = _blend(card, p["accent"], 0.16)
+    p["accent_border"] = _blend(card, p["accent"], 0.46)
+    p["bind_bg"] = _blend(card, p["accent"], 0.20)
+    p["bind_text"] = p["accent_text"]
+    return p
+
+
+THEMES = {
+    "dark": _finalize_theme(_DARK_RAW),
+    "light": _finalize_theme(_LIGHT_RAW),
+    "winter": _finalize_theme(_WINTER_RAW),
+}
+_ACTIVE_PALETTE = THEMES["dark"]
+
+
+def _resolve_theme(mode: str) -> str:
+    """Какая палитра реально применяется для выбранного режима темы."""
+    if mode == "system":
+        return _system_color_scheme()
+    if mode in ("dark", "light", "winter"):
+        return mode
+    return "dark"
+
+
+def _system_color_scheme() -> str:
+    """Светлая или тёмная тема Windows (для режима «Системная»)."""
+    if os.name == "nt":
+        try:
+            import winreg
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            ) as key:
+                value, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+            return "light" if int(value) else "dark"
+        except Exception:
+            pass
+    app = QApplication.instance()
+    if app is not None:
+        try:
+            scheme = app.styleHints().colorScheme()
+            if scheme == Qt.ColorScheme.Light:
+                return "light"
+            if scheme == Qt.ColorScheme.Dark:
+                return "dark"
+        except Exception:
+            pass
+    return "dark"
+
+
+def _theme_description(mode: str, resolved: str = "") -> str:
+    if mode == "dark":
+        return "Тёмная тема в стиле vwagq clicker: глубокий графитовый фон, карточки и лаймовый акцент."
+    if mode == "light":
+        return "Светлая тема: светлый фон, тёмный текст и тот же лаймовый акцент."
+    if mode == "system":
+        now = "светлая" if resolved == "light" else "тёмная"
+        return f"Системная тема: следует за оформлением Windows и переключается автоматически (сейчас {now})."
+    if mode == "winter":
+        return "Зимняя тема: падающий снег, сугробы и сосульки на кнопках, иней по краям окна — интерфейс словно замёрз. ❄"
+    return ""
+
+
+def _status_color(kind: str) -> str:
+    p = _ACTIVE_PALETTE
+    return p.get(kind, p["info"])
+
+
+QSS_TEMPLATE = """
+QWidget#central { background-color: $bg; }
+QDialog { background-color: $bg; }
+QDialog#promoDialog { background-color: $bg; }
+QLabel { color: $text_dim; font-size: 12px; }
+QLabel#brand { color: $text; font-size: 22px; font-weight: 800; }
+QLabel#brandSub { color: $text_faint; font-size: 10px; font-weight: 600; }
+QLabel#title { color: $text; font-size: 20px; font-weight: 800; }
+QLabel#muted { color: $text_dim; font-size: 12px; }
+QLabel#hint { color: $text_faint; font-size: 11px; }
+QLabel#warnHint { color: $warn; font-size: 11px; }
+QLabel#status { font-size: 12px; color: $info; padding-top: 2px; }
+QLabel#author { color: $author; font-size: 10px; font-weight: 600; padding-top: 0px; }
+QLabel#value { color: $accent_text; font-size: 12px; font-weight: 700; }
+QLabel#sectionTitle { color: $text; font-size: 13px; font-weight: 700; }
+QLabel#colHeader { color: $text_faint; font-size: 11px; font-weight: 600; }
+QLabel#rowNum {
+    background-color: $pill; color: $text_dim; border-radius: 7px;
+    font-weight: 700; font-size: 11px; padding: 3px 0px;
+}
+QLabel#promoWhere {
+    background-color: $pill; border: 1px solid $pill_border; border-radius: 10px;
+    padding: 9px 12px; color: $text; font-size: 12px;
+}
+QLabel#promoFlake {
+    background-color: $accent_soft; border: 1px solid $accent_border; border-radius: 14px;
+    color: $accent_text; font-size: 26px; font-weight: 700;
+}
+QLabel#promoText { color: $text_dim; font-size: 12px; }
+
+QFrame#card, QFrame#promoCard {
+    background-color: $card; border: 1px solid $card_border; border-radius: 16px;
+}
+QFrame#slotRow {
+    background-color: $inset; border: 1px solid $divider; border-radius: 10px;
+}
+QFrame#slotRowCapture {
+    background-color: $amber_soft; border: 1px solid $amber; border-radius: 10px;
+}
+
+QComboBox {
+    background-color: $inset; border: 1px solid $pill_border; border-radius: 10px;
+    padding: 6px 12px; color: $text; font-size: 12px; min-height: 20px;
+}
+QComboBox:hover { border-color: $stroke; background-color: $hover; }
+QComboBox:focus { border-color: $accent; }
+QComboBox::drop-down { border: none; width: 30px; }
+$arrow_rule
+QComboBox QAbstractItemView {
+    background-color: $menu_bg; color: $text; border: 1px solid $pill_border;
+    outline: 0; padding: 5px; selection-background-color: $accent;
+    selection-color: $on_accent;
+}
+
+QPushButton {
+    background-color: $pill; border: 1px solid $pill_border; border-radius: 9px;
+    padding: 6px 14px; color: $text; font-size: 12px; font-weight: 600;
+}
+QPushButton:hover { background-color: $hover; border-color: $stroke; }
+QPushButton:pressed { background-color: $pressed; }
+QPushButton:disabled { color: $text_faint; border-color: $divider; background-color: $inset; }
+QPushButton#iconBtn {
+    padding: 0px; font-family: "Segoe UI Symbol"; font-size: 17px; font-weight: 400;
+    min-width: 34px; max-width: 34px; min-height: 34px; max-height: 34px; border-radius: 10px;
+}
+QPushButton#iconBtn:hover { border-color: $accent; color: $accent_text; background-color: $hover; }
+QPushButton#stopBtn:hover { background-color: $coral_soft; border-color: $coral; color: $coral; }
+QPushButton#rageBtn { color: $amber; border-color: $amber_border; background-color: $amber_soft; }
+QPushButton#rageBtn:hover { border-color: $amber; color: $amber_top; background-color: $amber_soft_hover; }
+QPushButton#rageBtn:checked { background-color: $coral; border: 1px solid $coral_top; color: $on_accent; }
+QPushButton#rageBtn:checked:hover { background-color: $coral_top; border-color: $coral_top; color: $on_accent; }
+QPushButton#rowBtn { padding: 5px 10px; font-size: 11px; }
+QPushButton#rowBtn:disabled { color: $text_faint; border-color: $divider; background-color: $inset; }
+QPushButton#primaryBtn {
+    background-color: $accent; border: 1px solid $accent_top; color: $on_accent;
+    font-weight: 700; padding: 8px 16px; border-radius: 10px;
+}
+QPushButton#primaryBtn:hover { background-color: $accent_hover; border-color: $accent_top; color: $on_accent; }
+QPushButton#primaryBtn:pressed { background-color: $accent_pressed; color: $on_accent; }
+QPushButton#linkBtn { color: $accent_text; border-color: $accent_border; background-color: $accent_soft; }
+QPushButton#linkBtn:hover { background-color: $accent_soft; border-color: $accent; color: $accent_text; }
+QPushButton#segBtn {
+    background-color: $pill; border: 1px solid $pill_border; border-radius: 9px;
+    padding: 7px 10px; color: $text_dim; font-weight: 600;
+}
+QPushButton#segBtn:hover { background-color: $hover; color: $text; border-color: $stroke; }
+QPushButton#segBtn:checked { background-color: $accent; border: 1px solid $accent_top; color: $on_accent; font-weight: 700; }
+QPushButton#segBtn:checked:hover { background-color: $accent_hover; color: $on_accent; border-color: $accent_top; }
+
+QScrollArea#settingsScroll {
+    background-color: $inset; border: 1px solid $card_border; border-radius: 12px;
+}
+QScrollArea#settingsScroll > QWidget > QWidget { background-color: $inset; }
+QWidget#settingsList { background-color: $inset; }
+QScrollBar:vertical { background: transparent; width: 10px; margin: 4px 2px 4px 0px; }
+QScrollBar::handle:vertical { background: $stroke; min-height: 30px; border-radius: 4px; }
+QScrollBar::handle:vertical:hover { background: $accent; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
+
+QCheckBox { color: $text; font-size: 12px; font-weight: 600; spacing: 8px; }
+QCheckBox:disabled { color: $text_faint; }
+QCheckBox::indicator {
+    width: 16px; height: 16px; border: 1px solid $stroke; border-radius: 5px;
+    background: $inset;
+}
+QCheckBox::indicator:hover { border-color: $accent; }
+QCheckBox::indicator:checked { background: $accent; border-color: $accent; image: url($check); }
+QCheckBox::indicator:disabled { background: $inset; border-color: $divider; }
+
+QSlider::groove:horizontal { height: 5px; background: $slider_track; border-radius: 2px; }
+QSlider::sub-page:horizontal { background: $accent; border-radius: 2px; }
+QSlider::handle:horizontal {
+    width: 14px; height: 14px; margin: -6px 0; border-radius: 8px;
+    background: $accent; border: 2px solid $slider_ring;
+}
+QSlider::handle:horizontal:hover { background: $accent_hover; }
+
+QMenu {
+    background-color: $menu_bg; color: $text; border: 1px solid $pill_border;
+    padding: 6px;
+}
+QMenu::item { padding: 7px 24px 7px 28px; border-radius: 6px; }
+QMenu::item:selected { background-color: $accent; color: $on_accent; }
+QMenu::item:disabled { color: $text_faint; }
+QMenu::separator { height: 1px; background: $divider; margin: 5px 8px; }
+QMenu::indicator {
+    width: 13px; height: 13px; left: 8px;
+    border: 1px solid $stroke; border-radius: 4px; background: $inset;
+}
+QMenu::indicator:checked { background: $accent; border-color: $accent; image: url($check); }
+
+QToolTip {
+    background-color: $menu_bg; color: $text; border: 1px solid $pill_border; padding: 5px 8px;
+}
+"""
+
+
+def _prepare_arrow_image(color: str = "#8fa0b3", theme_key: str = "dark") -> str:
+    """Рисует стрелку для выпадающего списка и сохраняет её во временную папку."""
+    path = os.path.join(tempfile.gettempdir(), f"loudpad_arrow_{theme_key}.png")
+    try:
+        pm = QPixmap(48, 48)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pen = QPen(QColor(color), 5.0)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        chevron = QPainterPath()
+        chevron.moveTo(13.0, 18.0)
+        chevron.lineTo(24.0, 30.0)
+        chevron.lineTo(35.0, 18.0)
+        p.drawPath(chevron)
+        p.end()
+        if pm.save(path, "PNG"):
+            return path
+    except Exception:
+        pass
+    return ""
+
+
+def _prepare_check_image(color: str = "#0a1016", theme_key: str = "dark") -> str:
+    """Рисует галочку для чекбоксов и меню."""
+    path = os.path.join(tempfile.gettempdir(), f"loudpad_check_{theme_key}.png")
+    try:
+        pm = QPixmap(48, 48)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pen = QPen(QColor(color), 6.0)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        tick = QPainterPath()
+        tick.moveTo(10.0, 25.0)
+        tick.lineTo(20.0, 35.0)
+        tick.lineTo(38.0, 14.0)
+        p.drawPath(tick)
+        p.end()
+        if pm.save(path, "PNG"):
+            return path
+    except Exception:
+        pass
+    return ""
+
+
+def _app_qss(theme: str = "dark") -> str:
+    p = THEMES.get(theme, THEMES["dark"])
+    arrow = _prepare_arrow_image(p["arrow_color"], p["key"])
+    rule = ""
+    if arrow:
+        rule = 'QComboBox::down-arrow { image: url("%s"); width: 12px; height: 12px; }' % (
+            arrow.replace("\\", "/")
+        )
+    check = _prepare_check_image(p["check_color"], p["key"])
+    check_rule = check.replace("\\", "/") if check else ""
+    mapping = dict(p)
+    mapping["arrow_rule"] = rule
+    mapping["check"] = check_rule
+    return Template(QSS_TEMPLATE).substitute(mapping)
+
+
+def _build_palette(p: dict) -> QPalette:
+    pal = QPalette()
+    role = QPalette.ColorRole
+    colors = {
+        role.Window: p["bg"],
+        role.WindowText: p["text"],
+        role.Base: p["inset"],
+        role.AlternateBase: p["card"],
+        role.Text: p["text"],
+        role.Button: p["pill"],
+        role.ButtonText: p["text"],
+        role.BrightText: p["accent_top"],
+        role.Highlight: p["accent"],
+        role.HighlightedText: p["on_accent"],
+        role.ToolTipBase: p["menu_bg"],
+        role.ToolTipText: p["text"],
+        role.PlaceholderText: p["text_faint"],
+        role.Link: p["accent_text"],
+        role.Light: p["hover"],
+        role.Midlight: p["card_border"],
+        role.Mid: p["stroke"],
+        role.Dark: p["divider"],
+    }
+    for r, c in colors.items():
+        pal.setColor(r, QColor(c))
+    for r in (role.WindowText, role.Text, role.ButtonText):
+        pal.setColor(QPalette.ColorGroup.Disabled, r, QColor(p["text_faint"]))
+    return pal
+
+
+def _dark_palette() -> QPalette:
+    return _build_palette(THEMES["dark"])
+
+
+def _make_logo_pixmap(size: int = 34, palette: dict | None = None) -> QPixmap:
+    """Лаймовая плитка с буквой L — как логотип в шапке vwagq clicker."""
+    p = palette or _ACTIVE_PALETTE
+    scale = 2
+    pm = QPixmap(size * scale, size * scale)
+    pm.setDevicePixelRatio(scale)
+    pm.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pm)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setPen(Qt.PenStyle.NoPen)
+    s = float(size)
+    rect = QRectF(0.5, 0.5, s - 1.0, s - 1.0)
+    grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
+    grad.setColorAt(0.0, QColor(p["logo_top"]))
+    grad.setColorAt(1.0, QColor(p["logo_bottom"]))
+    path = QPainterPath()
+    path.addRoundedRect(rect, s * 0.30, s * 0.30)
+    painter.fillPath(path, QBrush(grad))
+    font = QFont("Segoe UI")
+    font.setPixelSize(max(10, int(round(s * 0.56))))
+    font.setBold(True)
+    painter.setFont(font)
+    painter.setPen(QColor(p["logo_icon"]))
+    painter.drawText(rect, int(Qt.AlignmentFlag.AlignCenter), "L")
+    painter.end()
+    return pm
+
+
+def _make_app_icon() -> QIcon:
+    return QIcon(_make_logo_pixmap(64, THEMES["dark"]))
+
+
+# --------------------------------------------------------------------------
+# Зимняя тема: снегопад, иней и сосульки поверх окна
+# --------------------------------------------------------------------------
+
+class SnowOverlay(QWidget):
+    """Полупрозрачный слой поверх окна: иней, сосульки и падающий снег.
+
+    Не принимает мышь и клавиатуру — только рисует поверх интерфейса.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._rng = random.Random(20261226)
+        self._flakes: list[dict] = []
+        self._last_tick = time.monotonic()
+        self._phase = 0.0
+        self._frost_cache: QPixmap | None = None
+        self._frost_size = (0, 0)
+        self._timer = QTimer(self)
+        self._timer.setInterval(33)
+        self._timer.timeout.connect(self._step)
+        self.hide()
+
+    def is_running(self) -> bool:
+        return self._timer.isActive()
+
+    def start(self):
+        w = max(1, self.width())
+        h = max(1, self.height())
+        if not self._flakes:
+            self._seed(w, h)
+        self._last_tick = time.monotonic()
+        self._timer.start()
+        self.show()
+        self.raise_()
+
+    def stop(self):
+        self._timer.stop()
+        self._flakes = []
+        self.hide()
+
+    def refresh_geometry(self):
+        parent = self.parentWidget()
+        if parent is not None:
+            self.setGeometry(parent.rect())
+        if self._timer.isActive():
+            self.raise_()
+
+    def _seed(self, w: int, h: int):
+        rng = random.Random(20261226)
+        count = max(26, min(84, int(w * h / 10500)))
+        flakes = []
+        for _ in range(count):
+            depth = rng.random()
+            radius = 0.9 + depth * 2.3
+            flakes.append({
+                "x": rng.uniform(0, w),
+                "y": rng.uniform(-h * 0.2, h),
+                "r": radius,
+                "speed": 16.0 + depth * 58.0,
+                "sway": 8.0 + depth * 24.0,
+                "phase": rng.uniform(0.0, 6.283),
+                "freq": 0.35 + rng.uniform(0.0, 0.5),
+                "alpha": int(64 + depth * 126),
+                "crystal": rng.random() < 0.26,
+                "spin": rng.uniform(-1.5, 1.5),
+                "ang": rng.uniform(0.0, 3.14),
+            })
+        self._flakes = flakes
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        w = max(1, self.width())
+        h = max(1, self.height())
+        if self._flakes:
+            for f in self._flakes:
+                f["x"] = min(float(w), max(0.0, f["x"] % max(1.0, float(w))))
+                f["y"] = min(float(h), max(0.0, f["y"] % max(1.0, float(h))))
+        elif self._timer.isActive():
+            self._seed(w, h)
+
+    def _step(self):
+        now = time.monotonic()
+        dt = max(0.0, min(0.08, now - self._last_tick))
+        self._last_tick = now
+        w = max(1, self.width())
+        h = max(1, self.height())
+        self._phase += dt
+        for f in self._flakes:
+            f["y"] += f["speed"] * dt
+            f["x"] += math.sin(self._phase * f["freq"] + f["phase"]) * f["sway"] * dt
+            f["ang"] += f["spin"] * dt
+            if f["y"] - f["r"] > h + 4:
+                f["y"] = -f["r"] - 4
+                f["x"] = self._rng.uniform(0, w)
+            if f["x"] < -6:
+                f["x"] = w + 5
+            elif f["x"] > w + 6:
+                f["x"] = -5
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        w = float(self.width())
+        h = float(self.height())
+        if w <= 1.0 or h <= 1.0:
+            return
+        # Иней и сосульки статичны — рисуем их один раз в кэш-картинку,
+        # а каждый кадр перерисовываем только падающий снег.
+        size = (self.width(), self.height())
+        if self._frost_cache is None or self._frost_size != size:
+            dpr = self.devicePixelRatioF() or 1.0
+            pm = QPixmap(int(w * dpr), int(h * dpr))
+            pm.setDevicePixelRatio(dpr)
+            pm.fill(Qt.GlobalColor.transparent)
+            fp = QPainter(pm)
+            fp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            self._paint_frost(fp, w, h)
+            fp.end()
+            self._frost_cache = pm
+            self._frost_size = size
+        painter.drawPixmap(0, 0, self._frost_cache)
+        self._paint_snow(painter, w, h)
+
+    def _paint_frost(self, painter: QPainter, w: float, h: float):
+        # Морозное свечение по углам
+        corners = ((0.0, 0.0), (w, 0.0), (0.0, h), (w, h))
+        for cx, cy in corners:
+            grad = QRadialGradient(cx, cy, 190.0)
+            grad.setColorAt(0.0, QColor(206, 238, 255, 46))
+            grad.setColorAt(0.45, QColor(160, 214, 248, 18))
+            grad.setColorAt(1.0, QColor(160, 214, 248, 0))
+            painter.fillRect(QRectF(0.0, 0.0, w, h), QBrush(grad))
+
+        # Ледяные кристаллы-лучи в углах
+        rng = random.Random(4242)
+        for cx, cy, sx, sy in ((0.0, 0.0, 1.0, 1.0), (w, 0.0, -1.0, 1.0),
+                               (0.0, h, 1.0, -1.0), (w, h, -1.0, -1.0)):
+            for _ in range(7):
+                ang = rng.uniform(0.10, 1.35)
+                length = rng.uniform(34.0, 108.0)
+                half_w = rng.uniform(1.2, 3.4)
+                dx = sx * math.cos(ang) * length
+                dy = sy * math.sin(ang) * length
+                nx = -math.sin(ang) * half_w
+                ny = math.cos(ang) * half_w
+                shard = QPainterPath()
+                shard.moveTo(cx, cy)
+                shard.lineTo(cx + dx + nx * sx, cy + dy + ny * sy)
+                shard.lineTo(cx + dx - nx * sx, cy + dy - ny * sy)
+                shard.closeSubpath()
+                alpha = int(rng.uniform(26, 62))
+                painter.fillPath(shard, QColor(218, 243, 255, alpha))
+            ring_pen = QPen(QColor(214, 242, 255, 42), 1.2)
+            painter.setPen(ring_pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawArc(QRectF(cx - 64.0, cy - 64.0, 128.0, 128.0), 0, 5760)
+
+        # Снежная кромка и сосульки по верхнему краю окна
+        top = QLinearGradient(0.0, 0.0, 0.0, 5.0)
+        top.setColorAt(0.0, QColor(236, 250, 255, 120))
+        top.setColorAt(1.0, QColor(200, 234, 255, 0))
+        painter.fillRect(QRectF(0.0, 0.0, w, 5.0), QBrush(top))
+        x = 4.0
+        while x < w - 4.0:
+            iw = rng.uniform(5.0, 11.0)
+            il = rng.uniform(6.0, 24.0)
+            ic = QPainterPath()
+            ic.moveTo(x - iw / 2.0, 0.0)
+            ic.lineTo(x + iw / 2.0, 0.0)
+            ic.lineTo(x + rng.uniform(-1.0, 1.0), il)
+            ic.closeSubpath()
+            ig = QLinearGradient(x, 0.0, x, il)
+            ig.setColorAt(0.0, QColor(226, 246, 255, 175))
+            ig.setColorAt(1.0, QColor(170, 222, 255, 40))
+            painter.fillPath(ic, QBrush(ig))
+            x += rng.uniform(17.0, 40.0)
+
+        # Тонкий снежный наст по нижнему краю
+        drift = QPainterPath()
+        drift.moveTo(0.0, h + 1.0)
+        drift.lineTo(0.0, h - 5.0)
+        steps = max(4, int(w // 46))
+        seg = w / steps
+        for i in range(steps):
+            x0 = i * seg
+            depth = 3.0 + 3.0 * math.sin(i * 1.7) + rng.uniform(0.0, 2.0)
+            drift.cubicTo(x0 + seg * 0.30, h - 5.0 - depth, x0 + seg * 0.70, h - 5.0 - depth, x0 + seg, h - 5.0)
+        drift.lineTo(w, h + 1.0)
+        drift.closeSubpath()
+        bottom = QLinearGradient(0.0, h - 12.0, 0.0, h)
+        bottom.setColorAt(0.0, QColor(232, 248, 255, 110))
+        bottom.setColorAt(1.0, QColor(190, 230, 255, 60))
+        painter.fillPath(drift, QBrush(bottom))
+
+    def _paint_snow(self, painter: QPainter, w: float, h: float):
+        painter.setPen(Qt.PenStyle.NoPen)
+        for f in self._flakes:
+            x = f["x"]
+            y = f["y"]
+            r = f["r"]
+            alpha = f["alpha"]
+            if f["crystal"]:
+                painter.setPen(QPen(QColor(240, 250, 255, min(255, alpha + 30)), 1.1))
+                for k in range(3):
+                    a = f["ang"] + k * math.pi / 3.0
+                    dx = math.cos(a) * r * 2.1
+                    dy = math.sin(a) * r * 2.1
+                    painter.drawLine(QPointF(x - dx, y - dy), QPointF(x + dx, y + dy))
+                painter.setPen(Qt.PenStyle.NoPen)
+            else:
+                painter.setBrush(QColor(210, 236, 255, alpha // 4))
+                painter.drawEllipse(QPointF(x, y), r * 1.9, r * 1.9)
+                painter.setBrush(QColor(248, 253, 255, alpha))
+                painter.drawEllipse(QPointF(x, y), r, r)
+
+
 class PadButton(QAbstractButton):
-    """Кнопка-слот с собственной отрисовкой."""
+    """Кнопка-слот с собственной отрисовкой (поддерживает все темы и зимний декор)."""
 
     def __init__(self, slot: int, parent=None):
         super().__init__(parent)
@@ -1034,49 +1870,73 @@ class PadButton(QAbstractButton):
         super().leaveEvent(event)
 
     def paintEvent(self, event):
+        p = _ACTIVE_PALETTE
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
         rect = QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5)
         path = QPainterPath()
-        path.addRoundedRect(rect, 10.0, 10.0)
+        path.addRoundedRect(rect, 14.0, 14.0)
         hovered = self._hover or self.underMouse()
+        winter = bool(p.get("winter"))
 
         if self.empty:
-            self._paint_empty(painter, rect, path, hovered)
+            self._paint_empty(painter, rect, path, hovered, p, winter)
             return
 
         if self.playing:
-            fill, border, bw = QColor("#173d2d"), QColor("#3ddc84"), 2.0
+            fill = QColor(p["pad_play_bg"])
+            border, bw = QColor(p["pad_play_border"]), 1.6
         elif self.capturing:
-            fill, border, bw = QColor("#3a3220"), QColor("#ffc857"), 2.0
+            fill = QColor(p["pad_capture_bg"])
+            border, bw = QColor(p["pad_capture_border"]), 1.6
         elif self.missing:
-            fill = QColor("#3b2830") if hovered else QColor("#301f27")
-            border, bw = QColor("#a25a66"), 1.3
+            fill = QColor(p["pad_missing_bg_hover"] if hovered else p["pad_missing_bg"])
+            border, bw = QColor(p["pad_missing_border"]), 1.3
         else:
             if self.isDown():
-                fill = QColor("#1e2634")
+                fill = QColor(p["pad_bg_down"])
             elif hovered:
-                fill = QColor("#2d394e")
+                fill = QColor(p["pad_bg_hover"])
             else:
-                fill = QColor("#242d3d")
-            border, bw = (QColor("#6382b0") if hovered else QColor("#3d4a61")), 1.3
+                fill = QColor(p["pad_bg"])
+            border, bw = (QColor(p["pad_border_hover"]) if hovered else QColor(p["pad_border"])), 1.3
+
+        # Мягкая тень под карточкой слота
+        sh = p.get("shadow_rgba")
+        if sh and not self.isDown():
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(*sh))
+            painter.drawRoundedRect(rect.adjusted(0.5, 2.5, -0.5, 2.5), 14.0, 14.0)
 
         painter.fillPath(path, fill)
+        if winter:
+            # «Замёрзшее стекло»: светлый блик сверху и холодное затемнение снизу
+            frost = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+            frost.setColorAt(0.0, QColor(196, 238, 255, 52))
+            frost.setColorAt(0.42, QColor(196, 238, 255, 0))
+            frost.setColorAt(1.0, QColor(2, 12, 26, 64))
+            painter.fillPath(path, QBrush(frost))
         painter.setPen(QPen(border, bw))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawPath(path)
 
         if self.playing and self.progress > 0.0:
             clip = QPainterPath()
-            clip.addRoundedRect(rect.adjusted(2.0, 2.0, -2.0, -2.0), 8.0, 8.0)
+            clip.addRoundedRect(rect.adjusted(2.0, 2.0, -2.0, -2.0), 12.0, 12.0)
             painter.save()
             painter.setClipPath(clip)
             w = rect.width() * max(0.0, min(1.0, self.progress))
+            bar = QColor(p["pad_play_bar"])
+            bar.setAlpha(int(p.get("pad_play_bar_alpha", 170)))
             painter.fillRect(
                 QRectF(rect.left(), rect.bottom() - 6.0, w, 6.0),
-                QColor(61, 220, 132, 150),
+                bar,
             )
             painter.restore()
+
+        if winter:
+            self._paint_snow_cap(painter, rect, path, intensity=1.0)
 
         # Название звука
         title_font = QFont(self.font())
@@ -1087,11 +1947,13 @@ class PadButton(QAbstractButton):
         elided = fm.elidedText(self.title, Qt.TextElideMode.ElideRight, max(10, int(rect.width()) - 20))
         title_top = rect.center().y() - 13.0 - (8.0 if self.missing else 0.0)
         if self.playing:
-            painter.setPen(QColor("#eafff3"))
+            painter.setPen(QColor(p["pad_play_text"]))
+        elif self.capturing:
+            painter.setPen(QColor(p["pad_capture_text"]))
         elif self.missing:
-            painter.setPen(QColor("#d79aa3"))
+            painter.setPen(QColor(p["pad_missing_text"]))
         else:
-            painter.setPen(QColor("#e8eef8"))
+            painter.setPen(QColor(p["pad_text"]))
         painter.drawText(
             QRectF(rect.left() + 10.0, title_top, rect.width() - 20.0, 26.0),
             int(Qt.AlignmentFlag.AlignCenter), elided,
@@ -1101,7 +1963,7 @@ class PadButton(QAbstractButton):
             small = QFont(self.font())
             small.setPointSizeF(8.0)
             painter.setFont(small)
-            painter.setPen(QColor("#c0848d"))
+            painter.setPen(QColor(p["pad_missing_sub"]))
             painter.drawText(
                 QRectF(rect.left() + 6.0, title_top + 26.0, rect.width() - 12.0, 18.0),
                 int(Qt.AlignmentFlag.AlignCenter), "файл не найден — нажмите",
@@ -1114,15 +1976,15 @@ class PadButton(QAbstractButton):
             key_font.setBold(True)
             kfm = QFontMetrics(key_font)
             tw = kfm.horizontalAdvance(self.hotkey)
-            pill = QRectF(rect.left() + 8.0, rect.top() + 8.0, max(22.0, tw + 12.0), 18.0)
+            pill = QRectF(rect.left() + 9.0, rect.top() + 9.0, max(24.0, tw + 14.0), 19.0)
             pill_path = QPainterPath()
-            pill_path.addRoundedRect(pill, 5.0, 5.0)
+            pill_path.addRoundedRect(pill, 6.0, 6.0)
             painter.fillPath(
                 pill_path,
-                QColor(61, 220, 132, 46) if self.playing else QColor(255, 255, 255, 20),
+                QColor(p["pad_play_hotkey_bg"] if self.playing else p["pad_hotkey_bg"]),
             )
             painter.setFont(key_font)
-            painter.setPen(QColor("#a8f0c9") if self.playing else QColor("#b3c1d8"))
+            painter.setPen(QColor(p["pad_play_hotkey_text"] if self.playing else p["pad_hotkey_text"]))
             painter.drawText(pill, int(Qt.AlignmentFlag.AlignCenter), self.hotkey)
 
         # Значок повтора
@@ -1131,9 +1993,9 @@ class PadButton(QAbstractButton):
             loop_font.setPointSizeF(11.5)
             loop_font.setBold(True)
             painter.setFont(loop_font)
-            painter.setPen(QColor("#8fe6b6") if self.playing else QColor("#8b9bb5"))
+            painter.setPen(QColor(p["pad_play_loop"] if self.playing else p["pad_loop"]))
             painter.drawText(
-                QRectF(rect.right() - 27.0, rect.top() + 5.0, 20.0, 22.0),
+                QRectF(rect.right() - 28.0, rect.top() + 5.0, 20.0, 22.0),
                 int(Qt.AlignmentFlag.AlignCenter), "↻",
             )
 
@@ -1142,24 +2004,110 @@ class PadButton(QAbstractButton):
             small.setPointSizeF(8.0)
             small.setItalic(True)
             painter.setFont(small)
-            painter.setPen(QColor("#ffd479"))
+            painter.setPen(QColor(p["pad_capture_border"]))
             painter.drawText(
                 QRectF(rect.left() + 8.0, rect.bottom() - 24.0, rect.width() - 16.0, 18.0),
                 int(Qt.AlignmentFlag.AlignCenter), "нажмите клавишу…",
             )
 
-    def _paint_empty(self, painter, rect, path, hovered):
-        painter.fillPath(path, QColor("#222a39") if hovered else QColor("#1a202c"))
+    def _paint_snow_cap(self, painter: QPainter, rect: QRectF, path: QPainterPath,
+                        intensity: float = 1.0):
+        """Сугроб со снегом и сосульками на верхней кромке слота."""
+        painter.save()
+        painter.setClipPath(path)
+        left, right, top = rect.left(), rect.right(), rect.top()
+        w = right - left
+        h = max(10.0, min(21.0, 11.0 + rect.height() * 0.06)) * intensity
+        snow = QPainterPath()
+        snow.moveTo(left - 1.0, top - 1.0)
+        snow.lineTo(left - 1.0, top + h * 0.42)
+        n = 5
+        seg = w / n
+        bumps = (0.0, 0.34, 0.12, 0.44, 0.18)
+        for i in range(n):
+            x0 = left + i * seg
+            x1 = x0 + seg
+            d = h * (0.92 + bumps[i % len(bumps)])
+            c1 = x0 + seg * 0.28
+            c2 = x0 + seg * 0.72
+            end_y = top + h * (0.42 + 0.10 * ((i + 1) % 2))
+            snow.cubicTo(c1, top + d + 5.0, c2, top + d + 5.0, x1, end_y)
+        snow.lineTo(right + 1.0, top - 1.0)
+        snow.closeSubpath()
+        grad = QLinearGradient(0.0, top, 0.0, top + h + 12.0)
+        grad.setColorAt(0.0, QColor(252, 255, 255, 248))
+        grad.setColorAt(0.52, QColor(214, 240, 255, 238))
+        grad.setColorAt(1.0, QColor(158, 210, 243, 180))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.fillPath(snow, QBrush(grad))
+
+        # Сосульки под снежной шапкой
+        if intensity >= 0.9:
+            icicles = ((0.13, 6.0, 9.0), (0.31, 4.5, 14.0), (0.52, 7.0, 8.0),
+                       (0.71, 4.0, 13.0), (0.87, 5.5, 7.0))
+            for fx, iw, il in icicles:
+                cx = left + w * fx
+                base_y = top + h * 0.84
+                ic = QPainterPath()
+                ic.moveTo(cx - iw / 2.0, base_y)
+                ic.lineTo(cx + iw / 2.0, base_y)
+                ic.lineTo(cx + 0.6, base_y + il)
+                ic.closeSubpath()
+                ig = QLinearGradient(cx, base_y, cx, base_y + il)
+                ig.setColorAt(0.0, QColor(230, 247, 255, 200))
+                ig.setColorAt(1.0, QColor(166, 220, 255, 70))
+                painter.fillPath(ic, QBrush(ig))
+
+        # Небольшие сугробы в нижних углах слота
+        for side in (0, 1):
+            drift = QPainterPath()
+            base = rect.bottom() + 1.0
+            span = min(46.0, w * 0.26)
+            dh = 6.0 + rect.height() * 0.03
+            if side == 0:
+                x0 = left - 1.0
+                drift.moveTo(x0, base)
+                drift.lineTo(x0, base - dh * 0.55)
+                drift.cubicTo(x0 + span * 0.25, base - dh * 1.6, x0 + span * 0.65, base - dh * 0.15, x0 + span, base)
+            else:
+                x1 = right + 1.0
+                drift.moveTo(x1, base)
+                drift.lineTo(x1, base - dh * 0.55)
+                drift.cubicTo(x1 - span * 0.25, base - dh * 1.6, x1 - span * 0.65, base - dh * 0.15, x1 - span, base)
+            drift.closeSubpath()
+            dg = QLinearGradient(0.0, base - dh * 1.7, 0.0, base)
+            dg.setColorAt(0.0, QColor(246, 252, 255, 225))
+            dg.setColorAt(1.0, QColor(176, 222, 248, 150))
+            painter.fillPath(drift, QBrush(dg))
+        painter.restore()
+
+    def _paint_empty(self, painter: QPainter, rect: QRectF, path: QPainterPath,
+                     hovered: bool, p: dict, winter: bool):
+        sh = p.get("shadow_rgba")
+        if sh:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(sh[0], sh[1], sh[2], int(sh[3] * 0.5)))
+            painter.drawRoundedRect(rect.adjusted(0.5, 2.5, -0.5, 2.5), 14.0, 14.0)
+        painter.fillPath(path, QColor(p["empty_bg_hover"] if hovered else p["empty_bg"]))
+        if winter:
+            frost = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+            frost.setColorAt(0.0, QColor(196, 238, 255, 40))
+            frost.setColorAt(0.5, QColor(196, 238, 255, 0))
+            frost.setColorAt(1.0, QColor(2, 12, 26, 50))
+            painter.fillPath(path, QBrush(frost))
         painter.setPen(QPen(
-            QColor("#5a6d8f") if hovered else QColor("#343e52"),
+            QColor(p["empty_border_hover"] if hovered else p["empty_border"]),
             1.4, Qt.PenStyle.DashLine,
         ))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawPath(path)
+        if winter:
+            self._paint_snow_cap(painter, rect, path, intensity=0.72)
         plus_font = QFont(self.font())
         plus_font.setPointSizeF(15.0)
         plus_font.setBold(True)
         painter.setFont(plus_font)
-        painter.setPen(QColor("#9db0cf") if hovered else QColor("#65728a"))
+        painter.setPen(QColor(p["empty_plus_hover"] if hovered else p["empty_plus"]))
         cy = rect.center().y()
         painter.drawText(
             QRectF(rect.left(), cy - 28.0, rect.width(), 32.0),
@@ -1168,187 +2116,11 @@ class PadButton(QAbstractButton):
         small = QFont(self.font())
         small.setPointSizeF(8.5)
         painter.setFont(small)
-        painter.setPen(QColor("#7b8ba6") if hovered else QColor("#556075"))
+        painter.setPen(QColor(p["empty_text_hover"] if hovered else p["empty_text"]))
         painter.drawText(
             QRectF(rect.left(), cy + 6.0, rect.width(), 20.0),
             int(Qt.AlignmentFlag.AlignCenter), "добавить звук",
         )
-
-
-# --------------------------------------------------------------------------
-# Оформление
-# --------------------------------------------------------------------------
-
-QSS = """
-QWidget#central { background-color: #151a23; }
-QLabel { color: #c9d4e6; font-size: 12px; }
-QLabel#title { color: #f2f6ff; font-size: 20px; font-weight: 800; }
-QLabel#muted { color: #8d9bb3; font-size: 12px; }
-QLabel#hint { color: #64718a; font-size: 11px; }
-QLabel#status { font-size: 12px; color: #9fb0c9; padding-top: 2px; }
-
-QComboBox {
-    background-color: #1c2330; border: 1px solid #3a4659; border-radius: 7px;
-    padding: 5px 10px; color: #e3eaf5; font-size: 12px; min-height: 18px;
-}
-QComboBox:hover { border-color: #56688a; }
-QComboBox:focus { border-color: #5aa9ff; }
-QComboBox::drop-down { border: none; width: 28px; }
-/*ARROW_RULE*/
-QComboBox QAbstractItemView {
-    background-color: #1c2330; color: #e3eaf5; border: 1px solid #3a4659;
-    outline: 0; padding: 4px; selection-background-color: #2a4a75;
-    selection-color: #ffffff;
-}
-
-QPushButton {
-    background-color: #202837; border: 1px solid #3a4659; border-radius: 7px;
-    padding: 5px 12px; color: #dfe7f3; font-size: 12px; font-weight: 600;
-}
-QPushButton:hover { background-color: #283347; border-color: #56688a; }
-QPushButton:pressed { background-color: #1b2230; }
-QPushButton#iconBtn {
-    padding: 0px; font-family: "Segoe UI Symbol"; font-size: 18px; font-weight: 400;
-    min-width: 32px; max-width: 32px; min-height: 30px; max-height: 30px;
-}
-QPushButton#stopBtn:hover {
-    background-color: #3a2730; border-color: #a35a68; color: #ffd7dd;
-}
-QPushButton#rageBtn { padding: 5px 12px; color: #ffb37a; border-color: #5b3a2a; }
-QPushButton#rageBtn:hover { background-color: #33241f; border-color: #b86b3c; color: #ffd0a8; }
-QPushButton#rageBtn:checked {
-    background-color: #6b1f1f; border: 1px solid #ff5c5c; color: #fff0f0;
-}
-QPushButton#rageBtn:checked:hover { background-color: #822626; border-color: #ff8080; }
-QPushButton#rowBtn { padding: 4px 10px; font-size: 11px; }
-QPushButton#rowBtn:disabled { color: #5c6678; border-color: #2b3648; background-color: #1b2230; }
-
-QDialog { background-color: #151a23; }
-QScrollArea#settingsScroll {
-    background-color: #151a23; border: 1px solid #2b3648; border-radius: 8px;
-}
-QScrollArea#settingsScroll > QWidget > QWidget { background-color: #151a23; }
-QWidget#settingsList { background-color: #151a23; }
-QFrame#slotRow {
-    background-color: #1b2230; border: 1px solid #2b3648; border-radius: 7px;
-}
-QFrame#slotRowCapture {
-    background-color: #2e2a1d; border: 1px solid #ffc857; border-radius: 7px;
-}
-QLabel#colHeader { color: #64718a; font-size: 11px; font-weight: 600; }
-QCheckBox { color: #e3eaf5; font-size: 12px; font-weight: 600; spacing: 8px; }
-QCheckBox:disabled { color: #5c6678; }
-QCheckBox::indicator {
-    width: 15px; height: 15px; border: 1px solid #4a5870; border-radius: 4px;
-    background: #182030;
-}
-QCheckBox::indicator:hover { border-color: #5aa9ff; }
-QCheckBox::indicator:checked { background: #3ddc84; border-color: #3ddc84; }
-QCheckBox::indicator:disabled { background: #182030; border-color: #2b3648; }
-
-QSlider::groove:horizontal { height: 5px; background: #323d51; border-radius: 2px; }
-QSlider::sub-page:horizontal { background: #5aa9ff; border-radius: 2px; }
-QSlider::handle:horizontal {
-    width: 14px; height: 14px; margin: -5px 0; border-radius: 7px;
-    background: #e8f0ff;
-}
-QSlider::handle:horizontal:hover { background: #ffffff; }
-
-QMenu {
-    background-color: #1c2330; color: #e3eaf5; border: 1px solid #3a4659;
-    padding: 5px;
-}
-QMenu::item { padding: 6px 24px 6px 28px; border-radius: 4px; }
-QMenu::item:selected { background-color: #2a4a75; }
-QMenu::item:disabled { color: #5c6678; }
-QMenu::separator { height: 1px; background: #334055; margin: 4px 6px; }
-QMenu::indicator {
-    width: 13px; height: 13px; left: 8px;
-    border: 1px solid #4a5870; border-radius: 3px; background: #182030;
-}
-QMenu::indicator:checked { background: #3ddc84; border-color: #3ddc84; }
-"""
-
-
-def _prepare_arrow_image() -> str:
-    """Рисует стрелку для выпадающего списка и сохраняет её во временную папку."""
-    path = os.path.join(tempfile.gettempdir(), "loudpad_arrow_down.png")
-    try:
-        pm = QPixmap(48, 48)
-        pm.fill(Qt.GlobalColor.transparent)
-        p = QPainter(pm)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        pen = QPen(QColor("#9fb0c9"), 5.0)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-        p.setPen(pen)
-        chevron = QPainterPath()
-        chevron.moveTo(13.0, 18.0)
-        chevron.lineTo(24.0, 30.0)
-        chevron.lineTo(35.0, 18.0)
-        p.drawPath(chevron)
-        p.end()
-        if pm.save(path, "PNG"):
-            return path
-    except Exception:
-        pass
-    return ""
-
-
-def _app_qss() -> str:
-    arrow = _prepare_arrow_image()
-    if arrow:
-        rule = (
-            'QComboBox::down-arrow { image: url("%s"); width: 12px; height: 12px; }'
-            % arrow.replace("\\", "/")
-        )
-    else:
-        rule = ""
-    return QSS.replace("/*ARROW_RULE*/", rule)
-
-
-def _dark_palette() -> QPalette:
-    pal = QPalette()
-    role = QPalette.ColorRole
-    colors = {
-        role.Window: "#151a23",
-        role.WindowText: "#e3eaf5",
-        role.Base: "#1a202c",
-        role.AlternateBase: "#202837",
-        role.Text: "#e3eaf5",
-        role.Button: "#242d3d",
-        role.ButtonText: "#e3eaf5",
-        role.BrightText: "#ffffff",
-        role.Highlight: "#2a4a75",
-        role.HighlightedText: "#ffffff",
-        role.ToolTipBase: "#1c2330",
-        role.ToolTipText: "#e3eaf5",
-        role.PlaceholderText: "#6b7890",
-        role.Link: "#5aa9ff",
-    }
-    for r, c in colors.items():
-        pal.setColor(r, QColor(c))
-    for r in (role.WindowText, role.Text, role.ButtonText):
-        pal.setColor(QPalette.ColorGroup.Disabled, r, QColor("#5c6678"))
-    return pal
-
-
-def _make_app_icon() -> QIcon:
-    pm = QPixmap(64, 64)
-    pm.fill(Qt.GlobalColor.transparent)
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor("#3ddc84"))
-    p.drawRoundedRect(4, 4, 56, 56, 14, 14)
-    p.setPen(QColor("#0f1a14"))
-    f = QFont("Segoe UI")
-    f.setPixelSize(32)
-    f.setBold(True)
-    p.setFont(f)
-    p.drawText(pm.rect(), int(Qt.AlignmentFlag.AlignCenter), "L")
-    p.end()
-    return QIcon(pm)
 
 
 class MainWindow(QMainWindow):
@@ -1358,7 +2130,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("LoudPad — звуки в микрофон")
         self.setAcceptDrops(True)
-        self.resize(860, 620)
+        self.resize(920, 650)
         self.setMinimumSize(680, 500)
 
         self.bridge = EngineBridge()
@@ -1387,6 +2159,10 @@ class MainWindow(QMainWindow):
         self._hook_down = set()      # зажатые клавиши (защита от автоповтора)
         self._loading = False
         self._hwnd = None
+        self._theme_mode = "dark"
+        self._resolved_theme = "dark"
+        self._winter_promo_seen = True
+        self._promo_active = False
 
         self._timer = QTimer(self)
         self._timer.setInterval(60)
@@ -1409,6 +2185,12 @@ class MainWindow(QMainWindow):
         self._refresh_devices()
         self._apply_all_hotkeys()
         self._restore_status()
+        try:
+            QApplication.instance().styleHints().colorSchemeChanged.connect(
+                self._on_system_scheme_changed
+            )
+        except Exception:
+            pass
 
         if self._default_mic_enabled:
             ok, msg = self._enable_default_mic(save=True, announce=False)
@@ -1423,6 +2205,9 @@ class MainWindow(QMainWindow):
                 f"Не найдено файлов: {missing}. Нажмите на такой слот, чтобы выбрать звук заново.",
                 "warn", timeout=7000,
             )
+
+        # Одноразовое предложение зимней темы (после обновления или первого запуска).
+        QTimer.singleShot(450, self._maybe_show_winter_promo)
 
     # ------------------------------------------------------------------
     # Построение интерфейса
@@ -1439,21 +2224,33 @@ class MainWindow(QMainWindow):
         return lbl
 
     def _build_ui(self):
-        self.setStyleSheet(_app_qss())
         central = QWidget()
         central.setObjectName("central")
         self.setCentralWidget(central)
         root = QVBoxLayout(central)
-        root.setContentsMargins(16, 14, 16, 12)
+        root.setContentsMargins(18, 14, 18, 10)
         root.setSpacing(10)
 
-        # Верхняя строка: название, выбор устройства вывода, обновление
+        # Шапка: логотип, название в стиле vwagq clicker, выбор устройства вывода
         header = QHBoxLayout()
         header.setSpacing(8)
-        title = QLabel("LoudPad")
-        title.setObjectName("title")
-        header.addWidget(title)
-        header.addSpacing(16)
+        self.logo_label = QLabel()
+        self.logo_label.setObjectName("logo")
+        self.logo_label.setFixedSize(34, 34)
+        self.logo_label.setPixmap(_make_logo_pixmap(34))
+        header.addWidget(self.logo_label)
+        brand_box = QVBoxLayout()
+        brand_box.setContentsMargins(0, 0, 0, 0)
+        brand_box.setSpacing(0)
+        self.title_label = QLabel()
+        self.title_label.setObjectName("brand")
+        self.title_label.setTextFormat(Qt.TextFormat.RichText)
+        brand_box.addWidget(self.title_label)
+        brand_sub = QLabel("звуки в микрофон")
+        brand_sub.setObjectName("brandSub")
+        brand_box.addWidget(brand_sub)
+        header.addLayout(brand_box)
+        header.addSpacing(14)
         header.addWidget(self._muted_label("Вывод:"))
         self.device_combo = QComboBox()
         self.device_combo.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
@@ -1469,7 +2266,7 @@ class MainWindow(QMainWindow):
         self.settings_btn.setObjectName("iconBtn")
         self.settings_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.settings_btn.setToolTip("Настройки и горячие клавиши слотов")
+        self.settings_btn.setToolTip("Настройки: тема оформления, горячие клавиши слотов")
         self.settings_btn.clicked.connect(self._open_settings)
         header.addWidget(self.settings_btn)
         self.refresh_btn = QPushButton("↻")
@@ -1481,8 +2278,11 @@ class MainWindow(QMainWindow):
         header.addWidget(self.refresh_btn)
         root.addLayout(header)
 
-        # Строка управления: громкость, подсказка, стоп
-        controls = QHBoxLayout()
+        # Карточка управления: громкость, подсказка, рейдж, стоп
+        self.controls_card = QFrame()
+        self.controls_card.setObjectName("card")
+        controls = QHBoxLayout(self.controls_card)
+        controls.setContentsMargins(14, 10, 14, 10)
         controls.setSpacing(10)
         controls.addWidget(self._muted_label("Громкость"))
         self.volume_slider = QSlider(Qt.Orientation.Horizontal)
@@ -1494,12 +2294,15 @@ class MainWindow(QMainWindow):
         self.volume_slider.valueChanged.connect(self._on_volume_changed)
         controls.addWidget(self.volume_slider)
         self.volume_label = QLabel("90%")
-        self.volume_label.setFixedWidth(38)
+        self.volume_label.setObjectName("value")
+        self.volume_label.setFixedWidth(40)
         controls.addWidget(self.volume_label)
         controls.addStretch(1)
         hint = QLabel("ПКМ по слоту — меню · файлы можно перетаскивать")
         hint.setObjectName("hint")
+        hint.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         controls.addWidget(hint)
+        self.hint_label = hint
         controls.addSpacing(4)
         self.rage_btn = QPushButton("🔥 Рейдж")
         self.rage_btn.setObjectName("rageBtn")
@@ -1517,12 +2320,12 @@ class MainWindow(QMainWindow):
         self.stop_btn.setToolTip("Остановить все звуки (Esc)")
         self.stop_btn.clicked.connect(lambda: self._stop_all())
         controls.addWidget(self.stop_btn)
-        root.addLayout(controls)
+        root.addWidget(self.controls_card)
 
         # Сетка слотов
         self.grid = QGridLayout()
-        self.grid.setHorizontalSpacing(8)
-        self.grid.setVerticalSpacing(8)
+        self.grid.setHorizontalSpacing(10)
+        self.grid.setVerticalSpacing(10)
         for slot in range(SLOTS):
             btn = PadButton(slot)
             btn.clicked.connect(lambda checked=False, s=slot: self._on_pad_clicked(s))
@@ -1541,6 +2344,122 @@ class MainWindow(QMainWindow):
         self.status_label.setObjectName("status")
         self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         root.addWidget(self.status_label)
+
+        # Декоративная подпись автора внизу окна: не выделяется, не копируется, не кликабельна
+        self.author_label = QLabel(AUTHOR_FOOTER_TEXT)
+        self.author_label.setObjectName("author")
+        self.author_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.author_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.author_label.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.author_label.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
+        self.author_label.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
+        self.author_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.author_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        root.addWidget(self.author_label)
+
+        # Слой зимней темы (снег, иней, сосульки) поверх содержимого окна
+        self._snow = SnowOverlay(central)
+        self._snow.setGeometry(central.rect())
+        self._apply_theme("dark", save=False)
+
+    # ------------------------------------------------------------------
+    # Темы оформления
+    # ------------------------------------------------------------------
+    def _apply_theme(self, mode: str, save: bool = True):
+        """Применяет тему: dark / light / system / winter. Логика звуков не меняется."""
+        mode = mode if mode in _THEME_ORDER else "dark"
+        resolved = _resolve_theme(mode)
+        self._theme_mode = mode
+        self._resolved_theme = resolved
+        global _ACTIVE_PALETTE
+        _ACTIVE_PALETTE = THEMES[resolved]
+        p = _ACTIVE_PALETTE
+        app = QApplication.instance()
+        if app is not None:
+            app.setPalette(_build_palette(p))
+        self.setStyleSheet(_app_qss(resolved))
+        if hasattr(self, "title_label"):
+            self.title_label.setText(
+                f'<span style="color:{p["text"]}">Loud</span>'
+                f'<span style="color:{p["accent_text"]}">Pad</span>'
+            )
+        if hasattr(self, "logo_label"):
+            self.logo_label.setPixmap(_make_logo_pixmap(34, p))
+        snow = getattr(self, "_snow", None)
+        if snow is not None:
+            if resolved == "winter":
+                snow.refresh_geometry()
+                snow.start()
+            else:
+                snow.stop()
+        for btn in getattr(self, "buttons", []):
+            btn.update()
+        if hasattr(self, "status_label"):
+            if getattr(self, "_capture_slot", None) is not None and self.status_label.text():
+                self.status_label.setStyleSheet(
+                    f"color: {_status_color('info')}; font-size: 12px; padding-top: 2px;"
+                )
+            else:
+                self._restore_status()
+        if save:
+            self._save_config()
+
+    def _on_system_scheme_changed(self, *args):
+        try:
+            if getattr(self, "_theme_mode", "") == "system" and _resolve_theme("system") != self._resolved_theme:
+                self._apply_theme("system", save=False)
+        except Exception:
+            pass
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        snow = getattr(self, "_snow", None)
+        if snow is not None:
+            snow.refresh_geometry()
+        hint = getattr(self, "hint_label", None)
+        if hint is not None:
+            hint.setVisible(self.width() >= 840)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        try:
+            if (event.type() == QEvent.Type.ActivationChange and self.isActiveWindow()
+                    and getattr(self, "_theme_mode", "") == "system"
+                    and _resolve_theme("system") != self._resolved_theme):
+                self._apply_theme("system", save=False)
+        except Exception:
+            pass
+
+    def _maybe_show_winter_promo(self):
+        """Один раз предлагает зимнюю тему после обновления или первого запуска."""
+        if getattr(self, "_winter_promo_seen", True) or getattr(self, "_promo_active", False):
+            return
+        if not self.isVisible():
+            return
+        self._promo_active = True
+        try:
+            if self._theme_mode == "winter":
+                self._winter_promo_seen = True
+                self._save_config()
+                return
+            dlg = WinterPromoDialog(self)
+            if dlg.exec() == int(QDialog.DialogCode.Accepted):
+                self._winter_promo_seen = True
+                self._apply_theme("winter", save=False)
+                self._save_config()
+                self._set_status(
+                    "Зимняя тема включена. Выключить её можно в ⚙ Настройках → Внешний вид.",
+                    "ok", timeout=6500,
+                )
+            else:
+                self._winter_promo_seen = True
+                self._save_config()
+                self._set_status(
+                    "Зимняя тема доступна в ⚙ Настройках → Внешний вид → Тема оформления.",
+                    "info", timeout=6000,
+                )
+        finally:
+            self._promo_active = False
 
     # ------------------------------------------------------------------
     # Устройства вывода
@@ -1731,7 +2650,7 @@ class MainWindow(QMainWindow):
         )
 
     def _set_status(self, text: str, kind: str = "info", timeout=3500):
-        color = STATUS_COLORS.get(kind, STATUS_COLORS["info"])
+        color = _status_color(kind)
         self.status_label.setStyleSheet(f"color: {color}; font-size: 12px; padding-top: 2px;")
         self.status_label.setText(text)
         self.status_label.setToolTip(text)
@@ -2398,6 +3317,11 @@ class MainWindow(QMainWindow):
         if not isinstance(cfg, dict):
             cfg = {}
 
+        # Тема оформления и одноразовое предложение зимней темы (обновление 1.1.0).
+        theme = cfg.get("theme")
+        self._theme_mode = theme if theme in _THEME_ORDER else "dark"
+        self._winter_promo_seen = bool(cfg.get("winter_promo_seen", False))
+
         dev = cfg.get("device")
         self._current_device_name = dev if isinstance(dev, str) and dev else None
 
@@ -2472,9 +3396,14 @@ class MainWindow(QMainWindow):
                     "token": None,
                 }
 
+        # Применяем сохранённую тему (для старого pads.json без "theme" — тёмная).
+        self._apply_theme(self._theme_mode, save=False)
+
     def _save_config(self):
         cfg = {
-            "version": 2,
+            "version": 3,
+            "theme": self._theme_mode,
+            "winter_promo_seen": bool(getattr(self, "_winter_promo_seen", True)),
             "device": self._current_device_name,
             "volume": int(self.volume_slider.value()),
             "rage": bool(self._rage_mode),
@@ -2528,7 +3457,7 @@ class MainWindow(QMainWindow):
 
 
 class SettingsDialog(QDialog):
-    """Окно настроек: горячие клавиши всех слотов."""
+    """Окно настроек: тема оформления, автор, горячие клавиши всех слотов."""
 
     SLOT_W = 30
     NAME_W = 300
@@ -2542,12 +3471,13 @@ class SettingsDialog(QDialog):
         self.main = main_window
         self._capture_slot = None
         self._rows = []
+        self._theme_buttons = {}
 
         self.setWindowTitle("Настройки — LoudPad")
         self.setModal(True)
         self.setStyleSheet(main_window.styleSheet())
-        self.resize(800, 700)
-        self.setMinimumSize(760, 580)
+        self.resize(820, 780)
+        self.setMinimumSize(760, 620)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)
@@ -2556,6 +3486,71 @@ class SettingsDialog(QDialog):
         title = QLabel("Настройки")
         title.setObjectName("title")
         root.addWidget(title)
+
+        # --- Внешний вид: выбор темы оформления ---
+        appearance = QFrame()
+        appearance.setObjectName("card")
+        appear_layout = QVBoxLayout(appearance)
+        appear_layout.setContentsMargins(14, 12, 14, 12)
+        appear_layout.setSpacing(8)
+
+        appear_head = QHBoxLayout()
+        appear_head.setSpacing(8)
+        appear_title = QLabel("Внешний вид")
+        appear_title.setObjectName("sectionTitle")
+        appear_head.addWidget(appear_title)
+        appear_head.addStretch(1)
+        appear_now = QLabel("применяется сразу")
+        appear_now.setObjectName("hint")
+        appear_head.addWidget(appear_now)
+        appear_layout.addLayout(appear_head)
+
+        theme_row = QHBoxLayout()
+        theme_row.setSpacing(8)
+        self._theme_group = QButtonGroup(self)
+        self._theme_group.setExclusive(True)
+        for mode in _THEME_ORDER:
+            btn = QPushButton(_THEME_LABELS[mode])
+            btn.setObjectName("segBtn")
+            btn.setCheckable(True)
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            btn.clicked.connect(lambda checked=False, m=mode: self._on_theme_selected(m))
+            self._theme_group.addButton(btn)
+            self._theme_buttons[mode] = btn
+            theme_row.addWidget(btn, 1)
+        appear_layout.addLayout(theme_row)
+
+        self.theme_desc = QLabel()
+        self.theme_desc.setObjectName("hint")
+        self.theme_desc.setWordWrap(True)
+        appear_layout.addWidget(self.theme_desc)
+        root.addWidget(appearance)
+
+        # --- О программе и автор ---
+        about = QFrame()
+        about.setObjectName("card")
+        about_layout = QHBoxLayout(about)
+        about_layout.setContentsMargins(14, 10, 14, 10)
+        about_layout.setSpacing(10)
+        about_text = QVBoxLayout()
+        about_text.setSpacing(2)
+        about_title = QLabel(f"{APP_NAME} {APP_VERSION}  ·  автор vwagq")
+        about_title.setObjectName("sectionTitle")
+        about_text.addWidget(about_title)
+        about_sub = QLabel("Исходный код и обновления: github.com/vwagq/loudpad")
+        about_sub.setObjectName("hint")
+        about_text.addWidget(about_sub)
+        about_layout.addLayout(about_text, 1)
+        self.github_btn = QPushButton("Профиль на GitHub ↗")
+        self.github_btn.setObjectName("linkBtn")
+        self.github_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.github_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.github_btn.setToolTip(f"Открыть профиль {GITHUB_PROFILE_URL} в браузере")
+        self.github_btn.clicked.connect(self._open_github)
+        about_layout.addWidget(self.github_btn)
+        root.addWidget(about)
 
         hint = QLabel(
             "Горячие клавиши слотов работают, даже когда LoudPad свёрнут: F1–F24, NumPad, "
@@ -2573,9 +3568,8 @@ class SettingsDialog(QDialog):
                 "от имени администратора, бинды работать не будут. Закройте LoudPad и запустите "
                 "его от имени администратора (правый клик по ярлыку → «Запуск от имени администратора»)."
             )
-            admin_hint.setObjectName("hint")
+            admin_hint.setObjectName("warnHint")
             admin_hint.setWordWrap(True)
-            admin_hint.setStyleSheet("color: #ffd479; font-size: 11px;")
             root.addWidget(admin_hint)
 
         # Микрофон Windows по умолчанию — для игр без выбора устройства ввода
@@ -2636,12 +3630,9 @@ class SettingsDialog(QDialog):
             row.setSpacing(self.GAP)
 
             num = QLabel(str(slot + 1))
+            num.setObjectName("rowNum")
             num.setFixedWidth(self.SLOT_W - 14)
             num.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            num.setStyleSheet(
-                "background-color: #242d3d; color: #9fb0c9; border-radius: 6px;"
-                "font-weight: 700; font-size: 11px; padding: 3px 0px;"
-            )
             row.addWidget(num)
             row.addSpacing(self.GAP)
 
@@ -2693,12 +3684,53 @@ class SettingsDialog(QDialog):
         bottom.addWidget(close_btn)
         root.addLayout(bottom)
 
+        # Снежный слой для зимней темы (поверх окна настроек)
+        self._snow = SnowOverlay(self)
+        self._snow.setGeometry(self.rect())
+
+        self._refresh_theme_ui()
         self._refresh_rows()
         self._show_info(
             "Выберите «Назначить…» и нажмите нужную клавишу. "
             "Esc — отмена, Backspace / Delete — снять клавишу.",
             "info",
         )
+
+    # ---- тема оформления и автор ----
+    def _refresh_theme_ui(self):
+        mode = self.main._theme_mode
+        for m, btn in self._theme_buttons.items():
+            btn.setChecked(m == mode)
+        self.theme_desc.setText(_theme_description(mode, self.main._resolved_theme))
+        if self.main._resolved_theme == "winter":
+            self._snow.setGeometry(self.rect())
+            self._snow.start()
+        else:
+            self._snow.stop()
+        QTimer.singleShot(0, self._snow.raise_)
+
+    def _on_theme_selected(self, mode: str):
+        if mode not in _THEME_ORDER:
+            return
+        changed = mode != self.main._theme_mode
+        if changed:
+            self.main._apply_theme(mode, save=True)
+            self.setStyleSheet(self.main.styleSheet())
+        self._refresh_theme_ui()
+        self._refresh_rows()
+        self._refresh_default_mic_desc()
+        if changed:
+            self._show_info(f"Тема оформления: {_THEME_LABELS[mode]}.", "ok")
+
+    def _open_github(self):
+        try:
+            ok = QDesktopServices.openUrl(QUrl(GITHUB_PROFILE_URL))
+        except Exception:
+            ok = False
+        if ok:
+            self._show_info(f"Профиль автора открыт в браузере: {GITHUB_PROFILE_URL}", "ok")
+        else:
+            self._show_info(f"Не удалось открыть браузер. Ссылка: {GITHUB_PROFILE_URL}", "warn")
 
     # ---- микрофон Windows по умолчанию ----
     def _refresh_default_mic_desc(self):
@@ -2741,12 +3773,13 @@ class SettingsDialog(QDialog):
 
     # ---- отображение ----
     def _show_info(self, text: str, kind: str = "info"):
-        color = STATUS_COLORS.get(kind, STATUS_COLORS["info"])
+        color = _status_color(kind)
         self.info_label.setStyleSheet(f"color: {color}; font-size: 12px;")
         self.info_label.setText(text)
         self.info_label.setToolTip(text)
 
     def _refresh_rows(self):
+        p = _ACTIVE_PALETTE
         for slot, row in enumerate(self._rows):
             pad = self.main.pads[slot]
             has_file = bool(pad.get("path"))
@@ -2759,10 +3792,10 @@ class SettingsDialog(QDialog):
 
             if not has_file:
                 row["name"].setText("— пусто —")
-                row["name"].setStyleSheet("color: #64718a;")
+                row["name"].setStyleSheet(f"color: {p['text_faint']};")
                 row["name"].setToolTip("Слот пуст — добавьте звук в главном окне.")
                 row["bind"].setText("—")
-                row["bind"].setStyleSheet("color: #64718a; font-size: 11px;")
+                row["bind"].setStyleSheet(f"color: {p['text_faint']}; font-size: 11px;")
                 row["bind"].setToolTip("")
                 row["assign"].setText("Назначить…")
                 row["assign"].setEnabled(False)
@@ -2775,27 +3808,29 @@ class SettingsDialog(QDialog):
                 full_name += "  (файл не найден)"
             fm = QFontMetrics(row["name"].font())
             row["name"].setText(fm.elidedText(full_name, Qt.TextElideMode.ElideRight, self.NAME_W - 4))
-            row["name"].setStyleSheet("color: #e8eef8;" if not pad.get("missing") else "color: #d79aa3;")
+            row["name"].setStyleSheet(
+                f"color: {p['error'] if pad.get('missing') else p['text']};"
+            )
             row["name"].setToolTip(full_name)
 
             hk = pad.get("hotkey")
             if hk:
                 row["bind"].setText(hk.get("label", ""))
                 row["bind"].setStyleSheet(
-                    "background-color: #173d2d; color: #a8f0c9; border-radius: 6px;"
+                    f"background-color: {p['bind_bg']}; color: {p['bind_text']}; border-radius: 7px;"
                     "font-weight: 700; font-size: 11px; padding: 3px 6px;"
                 )
                 row["bind"].setToolTip(f"Клавиша: {hk.get('label', '')}")
                 row["clear"].setEnabled(True)
             else:
                 row["bind"].setText("не назначена")
-                row["bind"].setStyleSheet("color: #64718a; font-size: 11px; padding: 3px 6px;")
+                row["bind"].setStyleSheet(f"color: {p['text_faint']}; font-size: 11px; padding: 3px 6px;")
                 row["bind"].setToolTip("")
                 row["clear"].setEnabled(False)
 
             if capturing:
                 row["assign"].setText("Нажмите клавишу…")
-                row["assign"].setStyleSheet("color: #ffd479; border-color: #ffc857;")
+                row["assign"].setStyleSheet(f"color: {p['amber']}; border-color: {p['amber']};")
             else:
                 row["assign"].setText("Изменить…" if hk else "Назначить…")
                 row["assign"].setStyleSheet("")
@@ -2898,9 +3933,99 @@ class SettingsDialog(QDialog):
             pass
         super().done(result)
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        snow = getattr(self, "_snow", None)
+        if snow is not None:
+            snow.setGeometry(self.rect())
+            if snow.is_running():
+                snow.raise_()
+
     def showEvent(self, event):
         super().showEvent(event)
         self.setFocus(Qt.FocusReason.OtherFocusReason)
+        snow = getattr(self, "_snow", None)
+        if snow is not None and snow.is_running():
+            snow.raise_()
+
+
+class WinterPromoDialog(QDialog):
+    """Одноразовое предложение включить зимнюю тему (после обновления / первого запуска)."""
+
+    def __init__(self, main_window):
+        super().__init__(main_window)
+        self.main = main_window
+        self.setObjectName("promoDialog")
+        self.setWindowTitle("Зимняя тема — LoudPad")
+        self.setModal(True)
+        self.setStyleSheet(main_window.styleSheet())
+        self.setFixedWidth(560)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 18, 18, 16)
+        root.setSpacing(12)
+
+        card = QFrame()
+        card.setObjectName("promoCard")
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(18, 16, 18, 16)
+        card_layout.setSpacing(10)
+
+        head = QHBoxLayout()
+        head.setSpacing(12)
+        flake = QLabel("❄")
+        flake.setObjectName("promoFlake")
+        flake.setFixedSize(48, 48)
+        flake.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        head.addWidget(flake)
+        titles = QVBoxLayout()
+        titles.setSpacing(1)
+        title = QLabel("Зимняя тема уже в LoudPad")
+        title.setObjectName("title")
+        titles.addWidget(title)
+        subtitle = QLabel(f"Новое оформление в обновлении {APP_VERSION}")
+        subtitle.setObjectName("hint")
+        titles.addWidget(subtitle)
+        head.addLayout(titles, 1)
+        card_layout.addLayout(head)
+
+        body = QLabel(
+            "По окну идёт снег, на кнопках лежат сугробы и сосульки, а края интерфейса "
+            "покрываются инеем. Зимняя тема не меняет звуки, слоты и горячие клавиши — "
+            "это только оформление, и включить его можно в любой момент."
+        )
+        body.setObjectName("promoText")
+        body.setWordWrap(True)
+        card_layout.addWidget(body)
+
+        where = QLabel(
+            "Где включить: ⚙ Настройки → Внешний вид → Тема оформления → «❄ Зимняя»"
+        )
+        where.setObjectName("promoWhere")
+        where.setWordWrap(True)
+        card_layout.addWidget(where)
+        root.addWidget(card)
+
+        btns = QHBoxLayout()
+        btns.setSpacing(10)
+        enable_text = "❄  Включить зимнюю тему"
+        self.enable_btn = QPushButton(enable_text)
+        self.enable_btn.setObjectName("primaryBtn")
+        self.enable_btn.setMinimumWidth(220)
+        self.enable_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.enable_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.enable_btn.setDefault(True)
+        self.enable_btn.clicked.connect(self.accept)
+        self.later_btn = QPushButton("Настроить позже")
+        self.later_btn.setObjectName("laterBtn")
+        self.later_btn.setMinimumWidth(160)
+        self.later_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.later_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.later_btn.clicked.connect(self.reject)
+        btns.addStretch(1)
+        btns.addWidget(self.later_btn)
+        btns.addWidget(self.enable_btn)
+        root.addLayout(btns)
 
 
 # --------------------------------------------------------------------------

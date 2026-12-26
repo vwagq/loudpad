@@ -2,7 +2,7 @@
 
 Здесь лежит всё для сборки автономного Windows-установщика. Пользователю не
 нужны Python, ffmpeg, Visual C++ Redistributable или виртуальная машина: он
-запускает один `LoudPad-Setup-1.0.0.exe`.
+запускает один `LoudPad-Setup-1.1.0.exe`.
 
 ## Быстрая сборка
 
@@ -20,11 +20,14 @@ powershell -ExecutionPolicy Bypass -File packaging\build.ps1
    `LICENSE.txt`, `README.txt` в `packaging\ffmpeg`;
 3. сгенерирует иконку и картинки мастера (`make_assets.py`);
 4. соберёт `dist\LoudPad\LoudPad.exe` через PyInstaller;
-5. соберёт `dist\LoudPad-Setup-1.0.0.exe` через Inno Setup 6.
+5. соберёт `dist\LoudPad-Setup-1.1.0.exe` через Inno Setup 6;
+6. упакует портативную сборку `dist\LoudPad-1.1.0-portable.zip`
+   (`LoudPad\`, `vbcable\`, `README.md`, `CHANGELOG.md`).
 
-Готовый установщик: **`dist\LoudPad-Setup-1.0.0.exe`**. Он публикуется в
-[GitHub Releases](https://github.com/vwagq/loudpad/releases/latest) вместе с
-портативной сборкой; в git большие бинарники (`dist\`, `ffmpeg.exe`) не входят.
+Готовые файлы: **`dist\LoudPad-Setup-1.1.0.exe`** и
+**`dist\LoudPad-1.1.0-portable.zip`**. Они публикуются в
+[GitHub Releases](https://github.com/vwagq/loudpad/releases/latest); в git
+большие бинарники (`dist\`, `ffmpeg.exe`) не входят.
 
 ## Что важно знать о сборке
 
@@ -54,7 +57,17 @@ powershell -ExecutionPolicy Bypass -File packaging\build.ps1
   `Install Driver` и перезагружает ПК. После установки драйвера галочка и ярлык
   скрываются (проверка службы `VBAudioVACMME` / `VBAudioVACWDM`).
 - **Данные пользователя.** Установщик и деинсталлятор не трогают
-  `%LOCALAPPDATA%\LoudPad` — звуки и настройки переживают обновление и удаление.
+  `%LOCALAPPDATA%\LoudPad` — звуки и настройки (включая выбранную тему
+  оформления) переживают обновление и удаление.
+- **Обновление поверх 1.0.0.** `AppId` в `LoudPad.iss` не менялся
+  (`{{6D7E0E0A-3B1E-4F4C-9E0C-2B8A4C1D5F77}}`), поэтому установщик 1.1.0
+  ставится поверх прошлой версии как обновление: `CloseApplications=yes`
+  закрывает запущенный LoudPad, файлы перезаписываются с `ignoreversion`, ярлыки
+  и данные пользователя сохраняются. На чистой машине установка проходит так же.
+- **Темы оформления.** Палитры `dark` / `light` / `winter` и QSS находятся в
+  начале блока «Оформление» в `loudpad.py`; режим `system` определяет тему
+  Windows через реестр (`AppsUseLightTheme`). Тема хранится в `pads.json`
+  (`theme`, `winter_promo_seen`; версия формата — 3).
 - **Inno Setup.** `PrivilegesRequired=admin` (обычная установка в
   `Program Files\LoudPad`), но разрешён `/CURRENTUSER` для установки без прав
   администратора (например, для автотестов). `shellexec runascurrentuser` на
@@ -67,28 +80,36 @@ powershell -ExecutionPolicy Bypass -File packaging\build.ps1
 
 ## Версия
 
-Сейчас версия `1.0.0`. При её изменении обновите:
+Сейчас версия `1.1.0` (интерфейс в стиле vwagq clicker, темы оформления,
+зимняя тема). При её изменении обновите:
 
 - `APP_VERSION` в `loudpad.py`;
 - `filevers`, `prodvers`, `FileVersion`, `ProductVersion` в `version_info.txt`;
 - значение по умолчанию `AppVersion` в `LoudPad.iss`;
-- `-Version` в вызове `build.ps1` (или аргумент `-Version 1.0.1`).
+- `-Version` в вызове `build.ps1` (или аргумент `-Version 1.1.1`);
+- упоминания версии в `README.md`, `CHANGELOG.md` и `packaging/README.md`.
 
 ## Проверка сборки
 
 Минимальный чек-лист после изменений:
 
 1. `python -m PyInstaller ... packaging\loudpad.spec` завершился без ошибок;
-2. `ISCC.exe /DAppVersion=1.0.0 packaging\LoudPad.iss` завершился без ошибок;
+2. `ISCC.exe /DAppVersion=1.1.0 packaging\LoudPad.iss` завершился без ошибок;
 3. установка без прав администратора:
-   `LoudPad-Setup-1.0.0.exe /CURRENTUSER /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="<временная папка>"`;
+   `LoudPad-Setup-1.1.0.exe /CURRENTUSER /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="<временная папка>"`;
 4. в установленной папке есть `LoudPad.exe`, `_internal\ffmpeg\ffmpeg.exe`,
    `vbcable\VBCABLE_Setup_x64.exe`, `README.md`;
 5. запуск установленного `LoudPad.exe`: окно открывается, выбирается
    виртуальный кабель, слоты и настройки сохраняются в `%LOCALAPPDATA%\LoudPad`;
 6. воспроизведение WAV/MP3/FLAC/OGG и M4A/WMA (через встроенный ffmpeg)
    слышно в виртуальном кабеле; глобальная клавиша срабатывает при свёрнутом окне;
-7. удаление через `unins000.exe /VERYSILENT`: папка программы и ярлыки удалены,
+7. темы в `Настройки → Внешний вид` переключаются и сохраняются в `pads.json`,
+   зимняя тема показывает снег и сугробы; при первом запуске один раз
+   появляется предложение зимней темы; кнопка «Профиль на GitHub ↗» открывает
+   <https://github.com/vwagq>;
+8. обновление поверх установленной 1.0.0: запуск `LoudPad-Setup-1.1.0.exe`
+   заменяет файлы, сохраняя `%LOCALAPPDATA%\LoudPad`;
+9. удаление через `unins000.exe /VERYSILENT`: папка программы и ярлыки удалены,
    `%LOCALAPPDATA%\LoudPad` на месте.
 
 ## Файлы
@@ -99,7 +120,7 @@ powershell -ExecutionPolicy Bypass -File packaging\build.ps1
 | `loudpad.spec` | Спецификация PyInstaller (onedir, ffmpeg, иконка, версия, UAC) |
 | `LoudPad.iss` | Скрипт Inno Setup 6 (русский мастер, ярлыки, VB-CABLE) |
 | `version_info.txt` | Ресурс версии для `LoudPad.exe` |
-| `make_assets.py` | Генерация `assets\loudpad.ico` и картинок мастера |
+| `make_assets.py` | Генерация `assets\loudpad.ico` и картинок мастера в лаймовой палитре |
 | `assets\` | Иконка и BMP для мастера установки |
 | `ffmpeg\` | Встроенный `ffmpeg.exe` + лицензия и README |
 | `cache\` | Кэш сборки (ffmpeg-архив, локальный Inno Setup) — можно удалять |

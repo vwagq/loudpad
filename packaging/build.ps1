@@ -14,7 +14,7 @@
 
 [CmdletBinding()]
 param(
-    [string]$Version = "1.0.0"
+    [string]$Version = "1.1.0"
 )
 
 $ErrorActionPreference = "Stop"
@@ -150,11 +150,39 @@ $installer = Join-Path $Dist "LoudPad-Setup-$Version.exe"
 if (-not (Test-Path -LiteralPath $installer)) {
     throw "Установщик не создан: $installer"
 }
+
+# --- 6. Портативный архив ---------------------------------------------------
+Write-Step "Сборка портативного архива"
+$appRoot = Split-Path -Parent $appExe
+$portableName = "LoudPad-$Version-portable"
+$portableZip = Join-Path $Dist "$portableName.zip"
+$staging = Join-Path $Cache $portableName
+if (Test-Path -LiteralPath $portableZip) { Remove-Item -LiteralPath $portableZip -Force }
+if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force }
+New-Item -ItemType Directory -Force -Path $staging | Out-Null
+Copy-Item -LiteralPath $appRoot -Destination (Join-Path $staging "LoudPad") -Recurse
+Copy-Item -LiteralPath (Join-Path $Root "vbcable") -Destination (Join-Path $staging "vbcable") -Recurse
+Copy-Item -LiteralPath (Join-Path $Root "README.md") -Destination (Join-Path $staging "README.md")
+Copy-Item -LiteralPath (Join-Path $Root "CHANGELOG.md") -Destination (Join-Path $staging "CHANGELOG.md")
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+[System.IO.Compression.ZipFile]::CreateFromDirectory(
+    $staging, $portableZip, [System.IO.Compression.CompressionLevel]::Optimal, $true
+)
+Remove-Item -LiteralPath $staging -Recurse -Force
+if (-not (Test-Path -LiteralPath $portableZip)) {
+    throw "Портативный архив не создан: $portableZip"
+}
+
 $size = [math]::Round((Get-Item -LiteralPath $installer).Length / 1MB, 2)
 $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash
+$zipSize = [math]::Round((Get-Item -LiteralPath $portableZip).Length / 1MB, 2)
+$zipHash = (Get-FileHash -LiteralPath $portableZip -Algorithm SHA256).Hash
 
 Write-Host ""
 Write-Host "Готово!" -ForegroundColor Green
 Write-Host "Установщик: $installer"
 Write-Host "Размер:     $size МБ"
 Write-Host "SHA-256:    $hash"
+Write-Host "Портатив:   $portableZip"
+Write-Host "Размер:     $zipSize МБ"
+Write-Host "SHA-256:    $zipHash"

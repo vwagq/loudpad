@@ -1,12 +1,15 @@
 ﻿; Inno Setup 6 script for LoudPad
-; Сборка: ISCC.exe /DAppVersion=1.0.0 LoudPad.iss
+; Сборка: ISCC.exe /DAppVersion=1.1.0 LoudPad.iss
 
 #define MyAppName "LoudPad"
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.1.0"
 #endif
-#define MyAppPublisher "LoudPad"
+#define MyAppPublisher "vwagq"
+#define MyAppURL "https://github.com/vwagq/loudpad"
 #define MyAppExeName "LoudPad.exe"
+; AppId НЕ менять: тот же идентификатор, что в 1.0.0, благодаря чему установщик
+; 1.1.0 ставится поверх прошлой версии как обычное обновление.
 #define MyAppId "{{6D7E0E0A-3B1E-4F4C-9E0C-2B8A4C1D5F77}"
 
 [Setup]
@@ -15,6 +18,9 @@ AppName={#MyAppName}
 AppVersion={#AppVersion}
 AppVerName={#MyAppName} {#AppVersion}
 AppPublisher={#MyAppPublisher}
+AppPublisherURL={#MyAppURL}
+AppSupportURL={#MyAppURL}
+AppUpdatesURL={#MyAppURL}/releases
 AppComments=Звуковая панель: звуки в микрофон для игр, Discord и Telegram
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
@@ -59,6 +65,7 @@ Source: "..\dist\LoudPad\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdi
 ; или галочка на последней странице мастера). Тихая/автоматическая установка не выполняется.
 Source: "..\vbcable\*"; DestDir: "{app}\vbcable"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\CHANGELOG.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Comment: "LoudPad — звуки в микрофон"

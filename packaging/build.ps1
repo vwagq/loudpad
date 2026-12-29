@@ -4,6 +4,7 @@
 #
 # Что делает скрипт:
 #   1. проверяет/ставит зависимости Python (requirements.txt, PyInstaller, Pillow);
+#   1a. проверяет наличие rnnoise\rnnoise.dll (без него сборка идёт только со спектральным ШП);
 #   2. скачивает ffmpeg essentials, если его ещё нет в packaging\ffmpeg;
 #   3. генерирует иконку и картинки мастера установки;
 #   4. собирает onedir-сборку dist\LoudPad (PyInstaller + встроенный ffmpeg);
@@ -14,7 +15,7 @@
 
 [CmdletBinding()]
 param(
-    [string]$Version = "1.1.0"
+    [string]$Version = "1.2.0"
 )
 
 $ErrorActionPreference = "Stop"

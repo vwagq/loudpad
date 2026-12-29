@@ -10,7 +10,7 @@ powershell -NoProfile -Command "try { Start-Process -FilePath '%~f0' -Verb RunAs
 if not errorlevel 1 exit /b
 
 :run
-python -c "import PyQt6, sounddevice, numpy, soundfile" >nul 2>nul
+python -c "import PyQt6, sounddevice, numpy, soundfile, scipy" >nul 2>nul
 if errorlevel 1 (
     echo Installing dependencies...
     python -m pip install -r requirements.txt

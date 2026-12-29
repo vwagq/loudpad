@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import copy
 import ctypes
 import json
 import math
@@ -58,6 +59,7 @@ from PyQt6.QtWidgets import (
     QAbstractButton,
     QApplication,
     QButtonGroup,
+    QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -67,21 +69,40 @@ from PyQt6.QtWidgets import (
     QLabel,
     QMainWindow,
     QMenu,
+    QMessageBox,
     QPushButton,
-    QCheckBox,
     QScrollArea,
     QSizePolicy,
     QSlider,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
+
+from loudpad_audio.buffers import AdaptiveRing
+from loudpad_audio.capture import MicCapture
+from loudpad_audio.config import (
+    EQ_BANDS,
+    EQ_GAIN_MAX_DB,
+    EQ_GAIN_MIN_DB,
+    LIMITS,
+    build_engine_params,
+    default_mixer_config,
+    normalize_mixer_config,
+)
+from loudpad_audio.device_manager import DeviceSessionManager
+from loudpad_audio.mixer import MixerCore
+from loudpad_audio.monitor import MonitorOutput
+from loudpad_audio.rnnoise import find_rnnoise_dll
+from loudpad_audio.voice import VoiceChain
 
 # --------------------------------------------------------------------------
 # Константы
 # --------------------------------------------------------------------------
 
 APP_NAME = "LoudPad"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
+CONFIG_VERSION = 4
 
 
 def _resolve_app_dir() -> str:
@@ -118,6 +139,7 @@ APP_DIR = _resolve_app_dir()
 RESOURCE_DIR = _resolve_resource_dir()
 SOUNDS_DIR = os.path.join(APP_DIR, "sounds")
 CONFIG_PATH = os.path.join(APP_DIR, "pads.json")
+DEVICE_SESSION_PATH = os.path.join(APP_DIR, "device_session.json")
 LOG_PATH = os.path.join(APP_DIR, "loudpad.log")
 
 SLOTS = 12
@@ -642,6 +664,74 @@ def list_output_devices():
     return result
 
 
+def list_input_devices():
+    """Список устройств записи (микрофонов). Предпочитаем WASAPI.
+
+    Физические микрофоны идут первыми, затем устройства по умолчанию и
+    виртуальные кабели (они для микрофона гарнитуры не подходят).
+    """
+    try:
+        devices = sd.query_devices()
+        hostapis = sd.query_hostapis()
+    except Exception:
+        return []
+    wasapi_ids = {
+        i for i, api in enumerate(hostapis)
+        if str(api.get("name", "")).lower() == "windows wasapi"
+    }
+    default_idx = None
+    for api in hostapis:
+        try:
+            if str(api.get("name", "")).lower() == "windows wasapi":
+                idx = api.get("default_input_device", -1)
+                if idx is not None and int(idx) >= 0:
+                    default_idx = int(idx)
+                    break
+        except Exception:
+            continue
+    if default_idx is None:
+        try:
+            default_idx = int(sd.default.device[0])
+        except Exception:
+            default_idx = None
+    result = []
+    seen = set()
+
+    def add(idx, dev):
+        name = str(dev.get("name", "")).strip() or f"Устройство {idx}"
+        if name in seen:
+            return
+        seen.add(name)
+        result.append({
+            "index": int(idx),
+            "name": name,
+            "samplerate": float(dev.get("default_samplerate") or 48000),
+            "channels": int(dev.get("max_input_channels", 0) or 0),
+            "virtual": _is_virtual_name(name),
+            "default": int(idx) == default_idx,
+        })
+
+    passes = [True, False] if wasapi_ids else [False]
+    for wasapi_only in passes:
+        for idx, dev in enumerate(devices):
+            if int(dev.get("max_input_channels", 0) or 0) <= 0:
+                continue
+            is_wasapi = int(dev.get("hostapi", -1)) in wasapi_ids
+            if wasapi_only and not is_wasapi:
+                continue
+            add(idx, dev)
+        if result:
+            break
+
+    # Физические микрофоны — наверх, среди них сначала устройство по умолчанию.
+    result.sort(key=lambda d: (
+        d["virtual"],
+        _virtual_rank(d["name"]) if d["virtual"] else 0,
+        not d["default"],
+    ))
+    return result
+
+
 # --------------------------------------------------------------------------
 # Декодирование и ресемплинг
 # --------------------------------------------------------------------------
@@ -744,14 +834,24 @@ def _resample(data: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
 
 
 class EngineBridge(QObject):
-    """Мост из аудиопотока в GUI-поток."""
+    """Мост из аудиопотоков в GUI-поток."""
     finished = pyqtSignal(int, int)
+    micEvent = pyqtSignal(str, str)
+    monitorEvent = pyqtSignal(str, str)
 
 
 class AudioEngine:
-    """Микшер: вывод через PortAudio (sounddevice) в выбранное устройство."""
+    """Звуковая панель + микшер: звуки слотов и голос микрофона → один выход.
 
-    def __init__(self):
+    Звуки воспроизводятся через PortAudio (sounddevice) в выбранное устройство
+    вывода, как и раньше. Дополнительно ядро микшера подмешивает в этот же
+    поток обработанный голос физического микрофона (через адаптивный кольцевой
+    буфер), пропускает сумму через Master Limiter и при необходимости отдаёт
+    её в поток мониторинга. Если микшер выключен, поведение колбэка полностью
+    совпадает с LoudPad 1.1.0.
+    """
+
+    def __init__(self, rnnoise_dirs=None):
         self._lock = threading.Lock()
         self._stream = None
         self._device_index = None
@@ -765,6 +865,38 @@ class AudioEngine:
         self._prepared_rate = None
         self._peaks = {}            # path_key -> пик подготовленного звука (для рейдж-режима)
         self.on_finished = None     # callback(uid, token) из аудиопотока
+
+        search_dirs = list(rnnoise_dirs or []) + [
+            RESOURCE_DIR, APP_DIR, os.path.dirname(os.path.abspath(__file__)),
+        ]
+        self._voice_chain = VoiceChain(search_dirs)
+        self._mic = MicCapture(self._voice_chain, on_event=self._forward_mic_event)
+        self._mixer = MixerCore()
+        self._monitor = None
+        self._monitor_request = None
+        self.on_mic_event = None
+        self.on_monitor_event = None
+        self._callback_load = 0.0
+        self._callback_errors = 0
+        self._output_xruns = 0
+        self._output_latency_ms = 0.0
+
+    # ---- события из аудиопотоков (пересылаются в GUI через сигналы) ----
+    def _forward_mic_event(self, kind: str, message: str):
+        cb = self.on_mic_event
+        if cb is not None:
+            try:
+                cb(kind, message)
+            except Exception:
+                pass
+
+    def _forward_monitor_event(self, kind: str, message: str):
+        cb = self.on_monitor_event
+        if cb is not None:
+            try:
+                cb(kind, message)
+            except Exception:
+                pass
 
     # ---- состояние ----
     @property
@@ -822,6 +954,9 @@ class AudioEngine:
                 pass
 
     def open_device(self, device_index: int):
+        # Поток мониторинга привязан к частоте основного выхода — закрываем и
+        # откроем заново после успешного запуска нового устройства.
+        self.stop_monitor()
         self._close_stream()
         info = sd.query_devices(device_index)
         rate = int(round(float(info.get("default_samplerate") or 48000)))
@@ -857,10 +992,26 @@ class AudioEngine:
                 continue
             self._stream = stream
             self._device_index = device_index
+            try:
+                lat = getattr(stream, "latency", 0.0)
+                if isinstance(lat, (tuple, list)):
+                    lat = lat[-1]
+                self._output_latency_ms = float(lat) * 1000.0
+            except Exception:
+                self._output_latency_ms = 0.0
+            # Если мониторинг был включён — восстанавливаем его на новой частоте.
+            req = self._monitor_request
+            if req is not None:
+                ok, msg = self.set_monitor(req.get("device_index"), req.get("volume", 0.8), req.get("mode", "voice"))
+                if not ok:
+                    self._forward_monitor_event("error", msg)
             return
         raise RuntimeError(f"не удалось открыть устройство ({_short_error(last_err, 120)})")
 
     def close(self):
+        self._monitor_request = None
+        self.stop_monitor()
+        self.stop_microphone()
         self._close_stream()
         with self._lock:
             self._voices.clear()
@@ -885,6 +1036,27 @@ class AudioEngine:
             self._voices.append({
                 "uid": uid, "token": token, "data": data, "length": len(data),
                 "pos": 0, "loop": bool(loop), "peak": peak,
+            })
+        return token
+
+    def play_test_tone(self) -> int:
+        """Короткий тон в основной выход — проверить, что звук доходит до кабеля."""
+        rate = int(self._rate) or 48000
+        n = int(rate * 0.8)
+        t = np.arange(n, dtype=np.float32) / float(rate)
+        env = np.ones(n, dtype=np.float32)
+        fade = max(1, int(rate * 0.025))
+        env[:fade] = np.linspace(0.0, 1.0, fade, dtype=np.float32)
+        env[-fade:] = np.linspace(1.0, 0.0, fade, dtype=np.float32)
+        tone = (0.28 * np.sin(2.0 * np.pi * 660.0 * t) * env).astype(np.float32)
+        data = np.repeat(tone[:, None], 2, axis=1)
+        with self._lock:
+            self._token += 1
+            token = self._token
+            self._voices = [v for v in self._voices if v["uid"] != -1]
+            self._voices.append({
+                "uid": -1, "token": token, "data": data, "length": len(data),
+                "pos": 0, "loop": False, "peak": 1.0,
             })
         return token
 
@@ -914,63 +1086,204 @@ class AudioEngine:
                     return min(1.0, max(0.0, v["pos"] / length))
         return None
 
+    # ---- микшер: настройки, микрофон, мониторинг ----
+    def configure_mixer(self, params: dict):
+        """Применяет параметры микшера (см. loudpad_audio.config.build_engine_params)."""
+        self._mixer.update_settings(params)
+        self._voice_chain.configure(params.get("processing"))
+
+    def start_microphone(self, device_index: int):
+        """Открывает физический микрофон. Возвращает (ok, сообщение)."""
+        self.stop_microphone()
+        ok = self._mic.start(
+            device_index,
+            make_ring=lambda rate: AdaptiveRing(rate, channels=1, target_ms=30.0),
+        )
+        if not ok:
+            return False, self._mic.error or "не удалось открыть микрофон"
+        self._mixer.set_mic_ring(self._mic.ring)
+        return True, f"Микрофон «{self._mic.device_name}» подключён ({self._mic.rate} Гц, {self._mic.channels} канал(а))."
+
+    def stop_microphone(self):
+        self._mixer.set_mic_ring(None)
+        self._mic.stop()
+
+    def set_monitor(self, device_index, volume: float = 0.8, mode: str = "voice"):
+        """Включает/переключает поток мониторинга. Возвращает (ok, сообщение)."""
+        if device_index is None:
+            self._monitor_request = None
+            self.stop_monitor()
+            return True, "Мониторинг выключен."
+        try:
+            device_index = int(device_index)
+        except (TypeError, ValueError):
+            return False, "некорректное устройство мониторинга"
+        volume = float(volume)
+        # Уже открыт на этот же выход? Меняем только громкость/режим (без перезапуска).
+        if (self._monitor is not None and self._monitor.active
+                and self._monitor_request is not None
+                and self._monitor_request.get("device_index") == device_index):
+            self._monitor_request = {"device_index": device_index, "volume": volume, "mode": mode}
+            return True, f"Мониторинг включён: «{self._monitor.device_name}»."
+        self._monitor_request = {"device_index": device_index, "volume": volume, "mode": mode}
+        self.stop_monitor()
+        if not self.is_open:
+            return False, "основной выход ещё не открыт — мониторинг будет запущен после его открытия"
+        if self._device_index is not None and device_index == int(self._device_index):
+            self._monitor_request = None
+            return False, "нельзя направить мониторинг на основной выход — это создаст петлю"
+        # Кольцо живёт на частоте основного выхода, а поток мониторинга
+        # открывается на частоте самого устройства мониторинга (AdaptiveRing
+        # сам пересчитывает шаг чтения и компенсирует дрейф).
+        engine_rate = int(self._rate)
+        try:
+            mon_info = sd.query_devices(device_index)
+            mon_rate = int(round(float(mon_info.get("default_samplerate") or engine_rate)))
+            if not (8000 <= mon_rate <= 192000):
+                mon_rate = engine_rate
+        except Exception:
+            mon_rate = engine_rate
+        ring = AdaptiveRing(engine_rate, channels=2, target_ms=40.0)
+        monitor = MonitorOutput(ring, device_index, mon_rate, on_event=self._forward_monitor_event)
+        self._mixer.set_monitor_ring(ring)
+        if not monitor.start():
+            self._mixer.set_monitor_ring(None)
+            return False, monitor.error or "не удалось открыть устройство мониторинга"
+        self._monitor = monitor
+        return True, f"Мониторинг включён: «{monitor.device_name}»."
+
+    def stop_monitor(self):
+        self._mixer.set_monitor_ring(None)
+        monitor, self._monitor = self._monitor, None
+        if monitor is not None:
+            try:
+                monitor.stop()
+            except Exception:
+                pass
+
+    def clear_monitor_request(self):
+        self._monitor_request = None
+        self.stop_monitor()
+
+    # ---- телеметрия ----
+    def get_meters(self) -> dict:
+        snap = {
+            "output_open": self.is_open,
+            "output_latency_ms": self._output_latency_ms,
+            "xruns_out": int(self._output_xruns),
+            "callback_load": float(self._callback_load),
+            "callback_errors": int(self._callback_errors),
+            "rnnoise_available": bool(self._voice_chain.rnnoise_available),
+            "rnnoise_error": self._voice_chain.rnnoise_error,
+            "rnnoise_requested_active": self._voice_chain.ns_engine_active,
+        }
+        snap.update(self._mixer.snapshot())
+        snap.update(self._mic.snapshot())
+        ring = self._mic.ring
+        if ring is not None:
+            ring_stats = ring.stats()
+        else:
+            ring_stats = {"underruns": 0, "overflows": 0, "dropped_samples": 0,
+                          "fill_ms": 0.0, "primed": False}
+        snap["ring"] = ring_stats
+        snap["underruns"] = int(ring_stats["underruns"])
+        snap["overflows"] = int(ring_stats["overflows"])
+        limiter_ms = self._mixer.latency_samples / float(self._rate) * 1000.0 if self._rate else 0.0
+        if ring_stats.get("primed"):
+            snap["latency_ms"] = (
+                float(self._mic.latency_ms) + float(ring_stats["fill_ms"])
+                + limiter_ms + float(self._output_latency_ms)
+            )
+        else:
+            snap["latency_ms"] = 0.0
+        monitor = self._monitor
+        snap["monitor_active"] = bool(monitor is not None and monitor.active)
+        snap["monitor_error"] = monitor.error if monitor is not None else ""
+        snap["monitor_xruns"] = int(monitor.xruns) if monitor is not None else 0
+        snap["monitor_latency_ms"] = float(monitor.latency_ms) if monitor is not None else 0.0
+        snap["monitor_device"] = monitor.device_name if monitor is not None else ""
+        return snap
+
     # ---- аудиопоток ----
     def _callback(self, outdata, frames, time_info, status):
+        t_start = time.perf_counter()
         ended = []
         try:
+            if status:
+                self._output_xruns += 1
             out = np.zeros((frames, 2), dtype=np.float32)
             with self._lock:
                 voices = self._voices
-                if not voices:
-                    outdata.fill(0)
-                    return
                 gain = self._gain
                 rage = self._rage
-                active = []
-                for v in voices:
-                    data = v["data"]
-                    length = v["length"]
-                    pos = v["pos"]
-                    offset = 0
-                    remaining = frames
-                    finished = False
-                    scale = (1.0 / (v.get("peak") or 1.0)) if rage else 1.0
-                    while remaining > 0:
-                        if pos >= length:
-                            if v["loop"]:
-                                pos = 0
+                if voices:
+                    active = []
+                    for v in voices:
+                        data = v["data"]
+                        length = v["length"]
+                        pos = v["pos"]
+                        offset = 0
+                        remaining = frames
+                        finished = False
+                        scale = (1.0 / (v.get("peak") or 1.0)) if rage else 1.0
+                        while remaining > 0:
+                            if pos >= length:
+                                if v["loop"]:
+                                    pos = 0
+                                else:
+                                    finished = True
+                                    break
+                            n = min(length - pos, remaining)
+                            if rage:
+                                out[offset:offset + n] += data[pos:pos + n] * scale
                             else:
-                                finished = True
-                                break
-                        n = min(length - pos, remaining)
-                        if rage:
-                            out[offset:offset + n] += data[pos:pos + n] * scale
+                                out[offset:offset + n] += data[pos:pos + n]
+                            pos += n
+                            offset += n
+                            remaining -= n
+                        if finished:
+                            ended.append((v["uid"], v["token"]))
                         else:
-                            out[offset:offset + n] += data[pos:pos + n]
-                        pos += n
-                        offset += n
-                        remaining -= n
-                    if finished:
-                        ended.append((v["uid"], v["token"]))
-                    else:
-                        v["pos"] = pos
-                        active.append(v)
-                if ended:
-                    self._voices = active
-                if rage:
-                    # Каждый звук нормализован по пику; громкость — сверх предела
-                    # с жёстким клиппингом: предельно громко и «грязно».
-                    out *= gain * RAGE_BOOST
-                elif gain != 1.0:
-                    out *= gain
+                            v["pos"] = pos
+                            active.append(v)
+                    if ended:
+                        self._voices = active
+                else:
+                    gain = self._gain
+                    rage = self._rage
+            if rage:
+                # Рейдж-режим: предельно громко и «грязно» (как в 1.0/1.1).
+                out *= gain * RAGE_BOOST
+                np.clip(out, -1.0, 1.0, out=out)
+            elif gain != 1.0:
+                out *= gain
+
+            mixer = self._mixer
+            if mixer.is_active:
+                # Ключевое отличие от 1.1.0: даже без активных слотов голос
+                # микрофона продолжает идти в виртуальный выход.
+                try:
+                    out = mixer.process(out, frames, self._rate)
+                except Exception:
+                    self._callback_errors += 1
+                    np.clip(out, -1.0, 1.0, out=out)
+            else:
                 np.clip(out, -1.0, 1.0, out=out)
             outdata[:] = out
         except Exception:
+            self._callback_errors += 1
             try:
                 outdata.fill(0)
             except Exception:
                 pass
-            return
+        finally:
+            try:
+                dt = time.perf_counter() - t_start
+                block_dur = frames / float(self._rate or 48000)
+                if block_dur > 0:
+                    self._callback_load = self._callback_load * 0.95 + (dt / block_dur) * 0.05
+            except Exception:
+                pass
         if ended and self.on_finished is not None:
             for uid, token in ended:
                 try:
@@ -1476,6 +1789,28 @@ QMenu::indicator {
     border: 1px solid $stroke; border-radius: 4px; background: $inset;
 }
 QMenu::indicator:checked { background: $accent; border-color: $accent; image: url($check); }
+
+QTabWidget#mainTabs::pane { border: none; background: transparent; top: -1px; }
+QTabWidget#mainTabs::tab-bar { alignment: left; }
+QTabWidget#mainTabs QTabBar::tab {
+    background-color: $pill; border: 1px solid $pill_border; border-radius: 9px;
+    padding: 7px 18px; margin-right: 6px; color: $text_dim; font-size: 12px; font-weight: 600;
+}
+QTabWidget#mainTabs QTabBar::tab:hover { background-color: $hover; color: $text; border-color: $stroke; }
+QTabWidget#mainTabs QTabBar::tab:selected {
+    background-color: $accent; border: 1px solid $accent_top; color: $on_accent; font-weight: 700;
+}
+QTabWidget#mainTabs QTabBar::tab:selected:hover { background-color: $accent_hover; color: $on_accent; }
+QWidget#tabPage, QWidget#mixerPanel, QWidget#mixerScrollContent { background: transparent; }
+QScrollArea#mixerScroll { background: transparent; border: none; }
+QScrollArea#mixerScroll > QWidget > QWidget { background: transparent; }
+QFrame#mixerCard {
+    background-color: $card; border: 1px solid $card_border; border-radius: 16px;
+}
+QFrame#mixerSub {
+    background-color: $inset; border: 1px solid $divider; border-radius: 10px;
+}
+QLabel#mixerValue { color: $accent_text; font-size: 12px; font-weight: 700; }
 
 QToolTip {
     background-color: $menu_bg; color: $text; border: 1px solid $pill_border; padding: 5px 8px;
@@ -2123,6 +2458,1453 @@ class PadButton(QAbstractButton):
         )
 
 
+# --------------------------------------------------------------------------
+# Вкладка «Микшер»: источники, уровни, обработка голоса, мониторинг
+# --------------------------------------------------------------------------
+
+def _cfg_get(cfg: dict, path):
+    node = cfg
+    for key in path:
+        if isinstance(node, dict):
+            node = node.get(key)
+        elif isinstance(node, (list, tuple)) and isinstance(key, int) and 0 <= key < len(node):
+            node = node[key]
+        else:
+            return None
+    return node
+
+
+def _cfg_set(cfg: dict, path, value):
+    node = cfg
+    for key in path[:-1]:
+        nxt = node.get(key) if isinstance(node, dict) else None
+        if nxt is None:
+            nxt = []
+            node[key] = nxt
+        node = nxt
+    if isinstance(node, dict):
+        node[path[-1]] = value
+    elif isinstance(node, list) and isinstance(path[-1], int) and 0 <= path[-1] < len(node):
+        node[path[-1]] = value
+
+
+def _same_hardware_name(name_a: str, name_b: str) -> bool:
+    """Похоже ли, что два устройства — наушники и микрофон одной гарнитуры.
+
+    Сравнивается часть имени в скобках: «Динамики (2- fifine Headset)» и
+    «Микрофон (2- fifine Headset)» → «2- fifine headset». Нужно только для
+    предупреждения об акустической обратной связи при мониторинге.
+    """
+    if not name_a or not name_b:
+        return False
+
+    def base(n: str) -> str:
+        n = n.strip().lower()
+        if " (" in n:
+            return n.rsplit(" (", 1)[1].rstrip(")").strip()
+        return n
+
+    a, b = base(name_a), base(name_b)
+    return bool(a) and a == b
+
+
+class LevelMeter(QWidget):
+    """Горизонтальный индикатор уровня (dBFS, шкала −60…0 дБ).
+
+    Рисуется по активной палитре темы: плавный градиент от акцентного цвета
+    через янтарный к коралловому, маркер пика и (опционально) LED перегрузки.
+    """
+
+    MIN_DB = -60.0
+    MAX_DB = 0.0
+
+    def __init__(self, parent=None, min_width: int = 120, height: int = 16, clip_led: bool = False):
+        super().__init__(parent)
+        self._level_db = -120.0
+        self._peak_db = -120.0
+        self._peak_hold = 0
+        self._clip_hold = 0
+        self._has_clip = bool(clip_led)
+        self.setMinimumWidth(int(min_width))
+        self.setFixedHeight(int(height))
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setToolTip("Уровень сигнала (dBFS)")
+
+    def set_level(self, level_db, clip: bool = False):
+        try:
+            level_db = float(level_db)
+        except Exception:
+            level_db = -120.0
+        if not math.isfinite(level_db):
+            level_db = -120.0
+        self._level_db = max(-120.0, min(0.0, level_db))
+        if self._level_db >= self._peak_db:
+            self._peak_db = self._level_db
+            self._peak_hold = 14
+        elif self._peak_hold > 0:
+            self._peak_hold -= 1
+        else:
+            self._peak_db = max(self._level_db, self._peak_db - 1.5)
+        if clip:
+            self._clip_hold = 35
+        elif self._clip_hold > 0:
+            self._clip_hold -= 1
+        self.update()
+
+    def reset(self):
+        self._level_db = -120.0
+        self._peak_db = -120.0
+        self._peak_hold = 0
+        self._clip_hold = 0
+        self.update()
+
+    def _fraction(self, db: float) -> float:
+        return max(0.0, min(1.0, (db - self.MIN_DB) / (self.MAX_DB - self.MIN_DB)))
+
+    def paintEvent(self, event):
+        p = _ACTIVE_PALETTE
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        led_space = 16.0 if self._has_clip else 0.0
+        track = QRectF(rect.left(), rect.top() + 1.0, max(4.0, rect.width() - led_space - 1.0), rect.height() - 2.0)
+        path = QPainterPath()
+        path.addRoundedRect(track, 4.0, 4.0)
+        painter.fillPath(path, QColor(p["inset"]))
+        painter.setPen(QPen(QColor(p["pill_border"]), 1.0))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(path)
+
+        frac = self._fraction(self._level_db)
+        if frac > 0.004:
+            fill_w = max(3.0, (track.width() - 2.0) * frac)
+            fill = QRectF(track.left() + 1.0, track.top() + 1.0, fill_w, track.height() - 2.0)
+            grad = QLinearGradient(track.left(), 0.0, track.right(), 0.0)
+            grad.setColorAt(0.0, QColor(p["accent"]))
+            grad.setColorAt(0.68, QColor(p["accent"]))
+            grad.setColorAt(0.82, QColor(p["amber"]))
+            grad.setColorAt(0.94, QColor(p["coral"]))
+            grad.setColorAt(1.0, QColor(p["coral"]))
+            painter.save()
+            painter.setClipPath(path)
+            painter.fillRect(fill, QBrush(grad))
+            painter.restore()
+
+        peak_frac = self._fraction(self._peak_db)
+        if peak_frac > 0.004:
+            x = track.left() + 1.0 + (track.width() - 2.0) * peak_frac
+            painter.setPen(QPen(QColor(p["text"]), 1.6))
+            painter.drawLine(QPointF(x, track.top() + 2.0), QPointF(x, track.bottom() - 2.0))
+
+        if self._has_clip:
+            cx = rect.right() - 7.0
+            cy = rect.center().y()
+            led = QColor(p["coral"]) if self._clip_hold > 0 else QColor(p["divider"])
+            painter.setPen(QPen(QColor(p["pill_border"]), 1.0))
+            painter.setBrush(led)
+            painter.drawEllipse(QPointF(cx, cy), 4.2, 4.2)
+        painter.end()
+
+
+class MixerPanel(QWidget):
+    """Вкладка «Микшер»: микрофон + звуковая панель → один виртуальный выход.
+
+    Панель только отображает состояние и меняет настройки; всей работой с
+    аудиодвижком, устройствами и сохранением конфигурации управляет MainWindow
+    (методы _on_mixer_changed, _on_mixer_mic_selected, _on_mixer_auto_default_toggled
+    и т. д.). Настройки читаются из self._cfg (та же схема, что в
+    pads.json → "mixer") и передаются в MainWindow методом get_config().
+    """
+
+    POLL_MS = 60
+
+    def __init__(self, main_window):
+        super().__init__(main_window)
+        self.setObjectName("mixerPanel")
+        self.main = main_window
+        self._syncing = True
+        self._cfg = default_mixer_config()
+        self._params: dict = {}
+        self._checks: dict = {}
+        self._monitor_candidates: list = []
+        self._mic_status_text = ""
+        self._mic_status_kind = "info"
+        self._monitor_status_text = "Мониторинг выключен."
+        self._monitor_status_kind = "info"
+        self._test_kind = "info"
+        self._last_snap: dict = {}
+        self._build_ui()
+        self._syncing = False
+        self._timer = QTimer(self)
+        self._timer.setInterval(self.POLL_MS)
+        self._timer.timeout.connect(self._tick)
+        self._update_enabled_states()
+        self._apply_static_styles()
+
+    # ------------------------------------------------------------------
+    # Построение интерфейса
+    # ------------------------------------------------------------------
+    def _card(self, title: str | None = None):
+        frame = QFrame()
+        frame.setObjectName("mixerCard")
+        lay = QVBoxLayout(frame)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(8)
+        if title:
+            head = QHBoxLayout()
+            head.setSpacing(8)
+            lbl = QLabel(title)
+            lbl.setObjectName("sectionTitle")
+            head.addWidget(lbl)
+            head.addStretch(1)
+            lay.addLayout(head)
+        return frame, lay
+
+    def _sub(self):
+        frame = QFrame()
+        frame.setObjectName("mixerSub")
+        lay = QVBoxLayout(frame)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(6)
+        return frame, lay
+
+    @staticmethod
+    def _caption(text: str, width: int = 150) -> QLabel:
+        lbl = QLabel(text)
+        lbl.setObjectName("muted")
+        lbl.setFixedWidth(int(width))
+        return lbl
+
+    @staticmethod
+    def _hint(text: str, wrap: bool = True) -> QLabel:
+        lbl = QLabel(text)
+        lbl.setObjectName("hint")
+        lbl.setWordWrap(wrap)
+        return lbl
+
+    # ---- параметры (слайдер + значение) ----
+    def _make_param(self, path, lo, hi, step, fmt, tooltip: str | None = None,
+                    slider_width: int | None = None):
+        slider = QSlider(Qt.Orientation.Horizontal)
+        steps = max(1, int(round((hi - lo) / float(step))))
+        slider.setRange(0, steps)
+        if slider_width:
+            slider.setFixedWidth(int(slider_width))
+        slider.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        slider.setCursor(Qt.CursorShape.PointingHandCursor)
+        if tooltip:
+            slider.setToolTip(tooltip)
+        try:
+            value = float(_cfg_get(self._cfg, path))
+        except Exception:
+            value = float(lo)
+        idx = int(round((value - lo) / float(step)))
+        idx = max(0, min(steps, idx))
+        slider.blockSignals(True)
+        slider.setValue(idx)
+        slider.blockSignals(False)
+        val_lbl = QLabel(fmt(lo + idx * step))
+        val_lbl.setObjectName("mixerValue")
+        val_lbl.setFixedWidth(56)
+        val_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self._params[tuple(path)] = {
+            "slider": slider, "label": val_lbl, "lo": float(lo), "step": float(step),
+            "fmt": fmt, "path": tuple(path),
+        }
+        slider.valueChanged.connect(lambda i, p=tuple(path): self._on_param_changed(p, i))
+        return slider, val_lbl
+
+    def _set_param_value(self, path, value):
+        entry = self._params.get(tuple(path))
+        if entry is None:
+            return
+        try:
+            idx = int(round((float(value) - entry["lo"]) / entry["step"]))
+        except Exception:
+            return
+        slider = entry["slider"]
+        slider.blockSignals(True)
+        slider.setValue(max(0, min(slider.maximum(), idx)))
+        slider.blockSignals(False)
+        entry["label"].setText(entry["fmt"](entry["lo"] + idx * entry["step"]))
+
+    def _on_param_changed(self, path, idx: int):
+        entry = self._params.get(tuple(path))
+        if entry is None:
+            return
+        value = entry["lo"] + int(idx) * entry["step"]
+        value = round(float(value), 3)
+        entry["label"].setText(entry["fmt"](value))
+        _cfg_set(self._cfg, tuple(path), value)
+        if not self._syncing:
+            self._notify_changed()
+
+    def _param_row(self, parent_layout, caption: str, path, lo, hi, step, fmt,
+                   tooltip: str | None = None, caption_width: int = 124,
+                   slider_width: int | None = None):
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        cap = self._caption(caption, caption_width)
+        cap.setToolTip(tooltip or caption)
+        row.addWidget(cap)
+        slider, val_lbl = self._make_param(path, lo, hi, step, fmt, tooltip, slider_width)
+        row.addWidget(slider, 1)
+        row.addWidget(val_lbl)
+        parent_layout.addLayout(row)
+        return slider, val_lbl
+
+    # ---- чекбоксы ----
+    def _make_check(self, text: str, path, tooltip: str | None = None) -> QCheckBox:
+        cb = QCheckBox(text)
+        cb.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        cb.setCursor(Qt.CursorShape.PointingHandCursor)
+        if tooltip:
+            cb.setToolTip(tooltip)
+        cb.setChecked(bool(_cfg_get(self._cfg, path)))
+        cb.toggled.connect(lambda checked, p=tuple(path): self._on_check_toggled(p, checked))
+        self._checks[tuple(path)] = cb
+        return cb
+
+    def _on_check_toggled(self, path, checked: bool):
+        _cfg_set(self._cfg, path, bool(checked))
+        self._update_enabled_states()
+        if not self._syncing:
+            self._notify_changed()
+
+    def _set_check(self, path, checked: bool):
+        cb = self._checks.get(tuple(path))
+        if cb is None:
+            return
+        cb.blockSignals(True)
+        cb.setChecked(bool(checked))
+        cb.blockSignals(False)
+
+    # ---- уведомление MainWindow об изменении настроек ----
+    def _notify_changed(self):
+        if self._syncing:
+            return
+        try:
+            self.main._on_mixer_changed(self.get_config())
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # Сборка виджетов
+    # ------------------------------------------------------------------
+    def _build_ui(self):
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        scroll = QScrollArea()
+        scroll.setObjectName("mixerScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        content = QWidget()
+        content.setObjectName("mixerScrollContent")
+        lay = QVBoxLayout(content)
+        lay.setContentsMargins(2, 10, 12, 10)
+        lay.setSpacing(12)
+
+        # Заголовок вкладки
+        top = QHBoxLayout()
+        top.setSpacing(10)
+        self.title_lbl = QLabel("Микшер")
+        self.title_lbl.setObjectName("title")
+        top.addWidget(self.title_lbl)
+        self.subtitle_lbl = self._hint(
+            "Голос гарнитуры и звуки слотов сводятся в один виртуальный микрофон — "
+            "в игре и Discord достаточно выбрать его.",
+            wrap=True,
+        )
+        self.subtitle_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        top.addWidget(self.subtitle_lbl, 1)
+        lay.addLayout(top)
+
+        lay.addWidget(self._build_sources_card())
+        lay.addWidget(self._build_processing_card())
+        lay.addWidget(self._build_monitor_card())
+        lay.addWidget(self._build_device_card())
+
+        # --- нижняя строка: тест и диагностика ---
+        bottom = QHBoxLayout()
+        bottom.setSpacing(10)
+        self.test_btn = QPushButton("Тест микрофона и выхода")
+        self.test_btn.setObjectName("linkBtn")
+        self.test_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.test_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.test_btn.setToolTip(
+            "Отправляет короткий тон в виртуальный выход (как звук слота).\n"
+            "Говорите в микрофон: индикатор микрофона должен двигаться, а в игре/записи — быть слышны тон и голос."
+        )
+        self.test_btn.clicked.connect(self._on_test_clicked)
+        bottom.addWidget(self.test_btn, 0)
+        self.test_label = self._hint("", wrap=True)
+        bottom.addWidget(self.test_label, 1)
+        lay.addLayout(bottom)
+
+        self.diag_label = self._hint("", wrap=True)
+        lay.addWidget(self.diag_label)
+        lay.addStretch(1)
+
+        scroll.setWidget(content)
+        outer.addWidget(scroll, 1)
+
+    def _build_sources_card(self):
+        card, lay = self._card("Источники и уровни")
+
+        self.mixer_enabled_check = self._make_check(
+            "Микшер включён — передавать голос микрофона вместе со звуками слотов",
+            ("enabled",),
+            "Если выключить, LoudPad работает как звуковая панель 1.1.0: в выход идут только звуки слотов.",
+        )
+        lay.addWidget(self.mixer_enabled_check)
+
+        # ---- микрофон ----
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.mic_dot = QLabel("●")
+        self.mic_dot.setFixedWidth(14)
+        self.mic_dot.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.mic_dot.setToolTip("Индикатор сигнала микрофона")
+        row.addWidget(self.mic_dot)
+        row.addWidget(self._caption("Микрофон гарнитуры", 150))
+        self.mic_combo = QComboBox()
+        self.mic_combo.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.mic_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.mic_combo.setMinimumWidth(140)
+        self.mic_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.mic_combo.setMinimumContentsLength(8)
+        self.mic_combo.setToolTip("Физический микрофон гарнитуры (виртуальные кабели не предлагаются — они создают петлю).")
+        self.mic_combo.activated.connect(self._on_mic_combo_activated)
+        row.addWidget(self.mic_combo, 2)
+        self.mic_refresh_btn = QPushButton("↻")
+        self.mic_refresh_btn.setObjectName("iconBtn")
+        self.mic_refresh_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.mic_refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.mic_refresh_btn.setToolTip("Обновить список микрофонов и переподключить выбранный")
+        self.mic_refresh_btn.clicked.connect(
+            lambda: self.main._refresh_mic_devices(keep_name=True, announce=True, restart=True)
+        )
+        row.addWidget(self.mic_refresh_btn)
+        self.mic_meter = LevelMeter(min_width=72)
+        self.mic_meter.setToolTip("Уровень обработанного голоса, отправляемого в микшер (после эффектов и громкости микрофона)")
+        row.addWidget(self.mic_meter, 1)
+        slider, val_lbl = self._make_param(
+            ("mic_volume",), 0, 200, 1, lambda v: f"{v:.0f}%",
+            "Громкость микрофона: 0–200 %. Не влияет на громкость звуков слотов.", 84,
+        )
+        row.addWidget(slider)
+        row.addWidget(val_lbl)
+        lay.addLayout(row)
+
+        self.mic_status = self._hint("Микрофон не выбран.", wrap=True)
+        lay.addWidget(self.mic_status)
+
+        # ---- звуки слотов ----
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addSpacing(14)
+        row.addWidget(self._caption("Звуки слотов", 150))
+        self.sounds_info = self._hint("", wrap=False)
+        row.addWidget(self.sounds_info, 2)
+        self.sounds_meter = LevelMeter(min_width=72)
+        self.sounds_meter.setToolTip("Уровень звукового канала (звуки слотов × громкость панели)")
+        row.addWidget(self.sounds_meter, 1)
+        self.sounds_slider = QSlider(Qt.Orientation.Horizontal)
+        self.sounds_slider.setRange(0, 100)
+        self.sounds_slider.setFixedWidth(84)
+        self.sounds_slider.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.sounds_slider.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sounds_slider.setToolTip("Общая громкость звуков слотов (тот же ползунок, что и на звуковой панели)")
+        self.sounds_slider.valueChanged.connect(self._on_sounds_slider)
+        row.addWidget(self.sounds_slider)
+        self.sounds_value = QLabel("90%")
+        self.sounds_value.setObjectName("mixerValue")
+        self.sounds_value.setFixedWidth(56)
+        self.sounds_value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        row.addWidget(self.sounds_value)
+        lay.addLayout(row)
+
+        # ---- мастер ----
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addSpacing(14)
+        row.addWidget(self._caption("Общий выход (Master)", 150))
+        self.master_info = self._hint("", wrap=False)
+        row.addWidget(self.master_info, 2)
+        self.master_meter = LevelMeter(min_width=72, clip_led=True)
+        self.master_meter.setToolTip("Итоговый уровень после мастер-лимитера; красный светодиод — перегрузка/срабатывание лимитера")
+        row.addWidget(self.master_meter, 1)
+        slider, val_lbl = self._make_param(
+            ("master_volume",), 0, 150, 1, lambda v: f"{v:.0f}%",
+            "Общая громкость итогового микса (голос + звуки), 0–150 %.", 84,
+        )
+        row.addWidget(slider)
+        row.addWidget(val_lbl)
+        lay.addLayout(row)
+
+        # ---- виртуальный выход ----
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addWidget(self._caption("Виртуальный выход", 150))
+        self.output_combo = QComboBox()
+        self.output_combo.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.output_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.output_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.output_combo.setMinimumContentsLength(8)
+        self.output_combo.setToolTip(
+            "Устройство, в которое идут голос и звуки.\n"
+            "Чтобы игра слышала их как микрофон, выберите ★-устройство виртуального кабеля (CABLE Input / Line 1)."
+        )
+        self.output_combo.activated.connect(self._on_output_combo_activated)
+        row.addWidget(self.output_combo, 1)
+        self.refresh_all_btn = QPushButton("↻")
+        self.refresh_all_btn.setObjectName("iconBtn")
+        self.refresh_all_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.refresh_all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.refresh_all_btn.setToolTip("Обновить списки устройств вывода, ввода и мониторинга")
+        self.refresh_all_btn.clicked.connect(self._on_refresh_all_clicked)
+        row.addWidget(self.refresh_all_btn)
+        lay.addLayout(row)
+
+        self.output_status = self._hint("", wrap=True)
+        lay.addWidget(self.output_status)
+        return card
+
+    def _build_processing_card(self):
+        card, lay = self._card("Обработка голоса")
+        self.processing_check = self._make_check(
+            "Обработка голоса включена (общий выключатель цепочки)",
+            ("processing_enabled",),
+            "Порядок обработки: шумоподавление → шумовой гейт → эквалайзер → компрессор. "
+            "Каждый эффект можно выключить отдельно; мастер-лимитер работает всегда.",
+        )
+        lay.addWidget(self.processing_check)
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(10)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+
+        # ---- 1. Noise Suppression ----
+        sub, sl = self._sub()
+        self.ns_check = self._make_check("Шумоподавление (Noise Suppression)", ("noise_suppression", "enabled"))
+        sl.addWidget(self.ns_check)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addWidget(self._caption("Движок", 110))
+        self.ns_engine_combo = QComboBox()
+        self.ns_engine_combo.addItem("RNNoise (нейросеть)", "rnnoise")
+        self.ns_engine_combo.addItem("Встроенное спектральное", "spectral")
+        self.ns_engine_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.ns_engine_combo.setMinimumContentsLength(8)
+        self.ns_engine_combo.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.ns_engine_combo.setToolTip(
+            "RNNoise — нативная библиотека rnnoise.dll (48 кГц), лучший результат на постоянном шуме.\n"
+            "Встроенное спектральное подавление работает без нативных библиотек и на любой частоте."
+        )
+        cur_engine = _cfg_get(self._cfg, ("noise_suppression", "engine"))
+        idx = self.ns_engine_combo.findData(cur_engine)
+        self.ns_engine_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.ns_engine_combo.activated.connect(self._on_ns_engine_activated)
+        row.addWidget(self.ns_engine_combo, 1)
+        sl.addLayout(row)
+        self._param_row(sl, "Сила", ("noise_suppression", "strength"), 0, 100, 1,
+                        lambda v: f"{v:.0f}%",
+                        "Сила шумоподавления: 0 % — выключено, выше — сильнее подавление фона "
+                        "(и больше риск артефактов на тихой речи).")
+        self.ns_live = self._hint("—")
+        sl.addWidget(self.ns_live)
+        sl.addStretch(1)
+        grid.addWidget(sub, 0, 0)
+
+        # ---- 2. Noise Gate ----
+        sub, sl = self._sub()
+        head = QHBoxLayout()
+        self.gate_check = self._make_check("Шумовой гейт (Noise Gate)", ("noise_gate", "enabled"))
+        head.addWidget(self.gate_check)
+        head.addStretch(1)
+        self.gate_state = QLabel("—")
+        self.gate_state.setObjectName("mixerValue")
+        head.addWidget(self.gate_state)
+        sl.addLayout(head)
+        self._param_row(sl, "Порог, дБ", ("noise_gate", "threshold_db"), -80, -10, 1,
+                        lambda v: f"{v:.0f} дБ",
+                        "Порог открытия гейта. Тише порога — гейт закрывается и ослабляет фон.")
+        self._param_row(sl, "Атака, мс", ("noise_gate", "attack_ms"), 0.5, 50, 0.5,
+                        lambda v: f"{v:.1f} мс",
+                        "Скорость открытия гейта при появлении голоса.")
+        self._param_row(sl, "Удержание, мс", ("noise_gate", "hold_ms"), 0, 400, 5,
+                        lambda v: f"{v:.0f} мс",
+                        "Сколько гейт остаётся открытым после того, как звук стал тише порога.")
+        self._param_row(sl, "Восстановление, мс", ("noise_gate", "release_ms"), 10, 500, 5,
+                        lambda v: f"{v:.0f} мс",
+                        "Скорость плавного закрытия гейта (без щелчков).")
+        self._param_row(sl, "Глубина, дБ", ("noise_gate", "range_db"), -80, 0, 1,
+                        lambda v: f"{v:.0f} дБ",
+                        "Насколько ослабляется сигнал в закрытом состоянии (0 дБ — гейт не ослабляет).")
+        sl.addStretch(1)
+        grid.addWidget(sub, 0, 1)
+
+        # ---- 3. Equalizer ----
+        sub, sl = self._sub()
+        head = QHBoxLayout()
+        self.eq_check = self._make_check("Эквалайзер (Equalizer)", ("eq", "enabled"))
+        head.addWidget(self.eq_check)
+        head.addStretch(1)
+        self.eq_reset_btn = QPushButton("Сбросить")
+        self.eq_reset_btn.setObjectName("rowBtn")
+        self.eq_reset_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.eq_reset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.eq_reset_btn.setToolTip("Вернуть все полосы эквалайзера к 0 дБ")
+        self.eq_reset_btn.clicked.connect(self._reset_eq)
+        head.addWidget(self.eq_reset_btn)
+        sl.addLayout(head)
+        for i, (name, kind, freq, _q) in enumerate(EQ_BANDS):
+            kind_ru = {"lowshelf": "низкая полка", "highshelf": "высокая полка"}.get(kind, "пик")
+            self._param_row(
+                sl, name, ("eq", "gains", i), EQ_GAIN_MIN_DB, EQ_GAIN_MAX_DB, 0.5,
+                lambda v: f"{v:+.1f} дБ",
+                f"{name} — {kind_ru} ({freq:.0f} Гц). Усиление полосы: от {EQ_GAIN_MIN_DB:.0f} до +{EQ_GAIN_MAX_DB:.0f} дБ.",
+            )
+        sl.addStretch(1)
+        grid.addWidget(sub, 1, 0)
+
+        # ---- 4. Compressor ----
+        sub, sl = self._sub()
+        head = QHBoxLayout()
+        self.comp_check = self._make_check("Компрессор (Compressor)", ("compressor", "enabled"))
+        head.addWidget(self.comp_check)
+        head.addStretch(1)
+        self.comp_live = QLabel("GR: 0.0 дБ")
+        self.comp_live.setObjectName("mixerValue")
+        self.comp_live.setToolTip("Текущее снижение усиления компрессором")
+        head.addWidget(self.comp_live)
+        sl.addLayout(head)
+        self._param_row(sl, "Порог, дБ", ("compressor", "threshold_db"), LIMITS["comp_threshold_db"][0], 0, 1,
+                        lambda v: f"{v:.0f} дБ",
+                        "Порог срабатывания компрессора: выше него громкость выравнивается.")
+        self._param_row(sl, "Степень, :1", ("compressor", "ratio"), 1.0, 20.0, 0.5,
+                        lambda v: f"{v:.1f}:1",
+                        "Степень сжатия: 1:1 — компрессия выключена, 4:1 — громкий сигнал выше порога ослабляется в 4 раза.")
+        self._param_row(sl, "Атака, мс", ("compressor", "attack_ms"), 0.5, 100, 0.5,
+                        lambda v: f"{v:.1f} мс",
+                        "Как быстро компрессор начинает сжимать громкий звук.")
+        self._param_row(sl, "Восстановление, мс", ("compressor", "release_ms"), 10, 500, 5,
+                        lambda v: f"{v:.0f} мс",
+                        "Как быстро компрессор возвращает громкость после тихого звука.")
+        self._param_row(sl, "Компенсация, дБ", ("compressor", "makeup_db"), -6, 18, 0.5,
+                        lambda v: f"{v:+.1f} дБ",
+                        "Makeup gain — добавка усиления после сжатия, чтобы вернуть громкость голоса.")
+        sl.addStretch(1)
+        grid.addWidget(sub, 1, 1)
+
+        lay.addLayout(grid)
+
+        # ---- 5. Master Limiter (всегда включён как защита выхода) ----
+        sub, sl = self._sub()
+        head = QHBoxLayout()
+        lim_title = QLabel("Master Limiter — защита выхода")
+        lim_title.setObjectName("sectionTitle")
+        head.addWidget(lim_title)
+        head.addStretch(1)
+        self.limiter_state = QLabel("—")
+        self.limiter_state.setObjectName("status")
+        head.addWidget(self.limiter_state)
+        sl.addLayout(head)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        cap = self._caption("Потолок, дБ", 86)
+        cap.setToolTip("Максимальный пик на выходе: от −6 до −0.1 dBFS")
+        row.addWidget(cap)
+        slider, val_lbl = self._make_param(
+            ("limiter", "ceiling_db"), LIMITS["limiter_ceiling_db"][0], LIMITS["limiter_ceiling_db"][1], 0.1,
+            lambda v: f"{v:.1f} дБ",
+            "Потолок выходного сигнала (dBFS). Ниже 0 dBFS — запас от цифровой перегрузки.", 90,
+        )
+        row.addWidget(slider)
+        row.addWidget(val_lbl)
+        row.addSpacing(10)
+        cap2 = self._caption("Восстановление, мс", 128)
+        cap2.setToolTip("Скорость возврата усиления после громкого пика")
+        row.addWidget(cap2)
+        slider2, val_lbl2 = self._make_param(
+            ("limiter", "release_ms"), LIMITS["limiter_release_ms"][0], LIMITS["limiter_release_ms"][1], 10,
+            lambda v: f"{v:.0f} мс",
+            "Как быстро лимитер возвращает усиление после пика (плавно, без «дыхания»).", 80,
+        )
+        row.addWidget(slider2)
+        row.addWidget(val_lbl2)
+        sl.addLayout(row)
+        self.limiter_live = self._hint("Лимитер включён всегда: он не даёт сумме голоса и звуков перегрузить виртуальный выход.", wrap=True)
+        sl.addWidget(self.limiter_live)
+        lay.addWidget(sub)
+        return card
+
+    def _build_monitor_card(self):
+        card, lay = self._card("Мониторинг (наушники)")
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.monitor_check = self._make_check(
+            "Мониторинг включён", ("monitor_enabled",),
+            "Слушать себя в наушниках. По умолчанию выключен; включается отдельным переключателем.",
+        )
+        row.addWidget(self.monitor_check)
+        row.addStretch(1)
+        row.addWidget(self._hint("Что слушать:", wrap=False))
+        self.monitor_mode_combo = QComboBox()
+        self.monitor_mode_combo.addItem("Обработанный голос", "voice")
+        self.monitor_mode_combo.addItem("Итоговый микс", "mix")
+        self.monitor_mode_combo.setToolTip("Обработанный голос — только микрофон после эффектов.\nИтоговый микс — то, что слышит игра: голос + звуки слотов после мастер-лимитера.")
+        self.monitor_mode_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.monitor_mode_combo.setMinimumContentsLength(8)
+        cur_mode = _cfg_get(self._cfg, ("monitor_mode",))
+        idx = self.monitor_mode_combo.findData(cur_mode)
+        self.monitor_mode_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.monitor_mode_combo.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.monitor_mode_combo.activated.connect(self._on_monitor_mode_activated)
+        row.addWidget(self.monitor_mode_combo)
+        lay.addLayout(row)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addWidget(self._caption("Устройство вывода", 150))
+        self.monitor_device_combo = QComboBox()
+        self.monitor_device_combo.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.monitor_device_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.monitor_device_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.monitor_device_combo.setMinimumContentsLength(8)
+        self.monitor_device_combo.setToolTip("Наушники или колонки для прослушивания. Виртуальный кабель и основной выход недоступны — это исключает петлю.")
+        self.monitor_device_combo.activated.connect(self._on_monitor_device_activated)
+        row.addWidget(self.monitor_device_combo, 1)
+        slider, val_lbl = self._make_param(
+            ("monitor_volume",), 0, 100, 1, lambda v: f"{v:.0f}%",
+            "Громкость мониторинга (не влияет на то, что слышит игра/собеседник).", 84,
+        )
+        row.addWidget(slider)
+        row.addWidget(val_lbl)
+        lay.addLayout(row)
+
+        self.monitor_status = self._hint(self._monitor_status_text, wrap=True)
+        lay.addWidget(self.monitor_status)
+        self.monitor_warn = QLabel("")
+        self.monitor_warn.setObjectName("warnHint")
+        self.monitor_warn.setWordWrap(True)
+        self.monitor_warn.hide()
+        lay.addWidget(self.monitor_warn)
+        lay.addWidget(self._hint(
+            "Используйте наушники. Виртуальный кабель и основной выход микшера в списке отсутствуют, "
+            "поэтому программная петля «мониторинг → кабель → микрофон» невозможна. Если наушники и микрофон "
+            "относятся к одной гарнитуре, громкость мониторинга лучше держать небольшой — иначе возможна "
+            "акустическая обратная связь.",
+            wrap=True,
+        ))
+        return card
+
+    def _build_device_card(self):
+        card, lay = self._card("Микрофон Windows по умолчанию")
+        self.auto_default_check = QCheckBox(
+            "Переключать микрофон Windows при запуске и восстанавливать при выходе"
+        )
+        self.auto_default_check.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.auto_default_check.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.auto_default_check.setToolTip(
+            "LoudPad сохраняет исходные устройства записи для ролей «обычные приложения», «мультимедиа» и «связь» "
+            "и назначает виртуальный микрофон (например, CABLE Output). При выходе прежние устройства возвращаются."
+        )
+        self.auto_default_check.toggled.connect(self._on_auto_default_toggled)
+        lay.addWidget(self.auto_default_check)
+        self.default_mic_desc = self._hint("", wrap=True)
+        lay.addWidget(self.default_mic_desc)
+        btns = QHBoxLayout()
+        btns.setSpacing(8)
+        self.restore_prev_btn = QPushButton("Вернуть прежний микрофон Windows")
+        self.restore_prev_btn.setObjectName("rowBtn")
+        self.restore_prev_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.restore_prev_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.restore_prev_btn.setToolTip(
+            "Повторно восстановить сохранённые устройства записи Windows (например, после того как "
+            "отключённый микрофон снова подключён)."
+        )
+        self.restore_prev_btn.clicked.connect(self._on_restore_prev_clicked)
+        btns.addWidget(self.restore_prev_btn)
+        self.discard_session_btn = QPushButton("Забыть сессию")
+        self.discard_session_btn.setObjectName("rowBtn")
+        self.discard_session_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.discard_session_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.discard_session_btn.setToolTip(
+            "Удалить сохранённую сессию переключения без изменения устройств Windows. "
+            "Если сейчас выбраны виртуальные устройства, они останутся выбранными."
+        )
+        self.discard_session_btn.clicked.connect(self._on_discard_session_clicked)
+        btns.addWidget(self.discard_session_btn)
+        btns.addStretch(1)
+        lay.addLayout(btns)
+        lay.addWidget(self._hint(
+            "Сохраняются endpoint ID всех трёх ролей (Console, Multimedia, Communications). Если вы вручную "
+            "сменили микрофон во время работы LoudPad, ваш выбор не перезаписывается. Если прежнее устройство "
+            "отключено, случайное не выбирается — подключите его и нажмите «Вернуть прежний микрофон Windows».",
+            wrap=True,
+        ))
+        return card
+
+    # ------------------------------------------------------------------
+    # Обработчики элементов управления
+    # ------------------------------------------------------------------
+    def _on_mic_combo_activated(self, index: int):
+        name = self.mic_combo.itemData(index)
+        if not name:
+            self.set_mic_devices(self.main.mic_devices, self.main._mic_device_name)
+            return
+        try:
+            self.main._on_mixer_mic_selected(str(name))
+        except Exception:
+            pass
+
+    def _on_output_combo_activated(self, index: int):
+        name = self.output_combo.itemData(index)
+        if name:
+            try:
+                self.main._set_output_by_name(str(name))
+            except Exception:
+                pass
+
+    def _on_sounds_slider(self, value: int):
+        self.sounds_value.setText(f"{int(value)}%")
+        if self._syncing:
+            return
+        try:
+            if self.main.volume_slider.value() != int(value):
+                self.main.volume_slider.setValue(int(value))
+            self.main._schedule_save()
+        except Exception:
+            pass
+
+    def set_sound_volume(self, value: int):
+        """Синхронизация ползунка звуков с главным окном (без обратного вызова)."""
+        value = max(0, min(100, int(value)))
+        self.sounds_slider.blockSignals(True)
+        self.sounds_slider.setValue(value)
+        self.sounds_slider.blockSignals(False)
+        self.sounds_value.setText(f"{value}%")
+
+    def _on_ns_engine_activated(self, index: int):
+        engine = self.ns_engine_combo.itemData(index)
+        self._cfg["noise_suppression"]["engine"] = "spectral" if engine == "spectral" else "rnnoise"
+        self._notify_changed()
+
+    def _on_monitor_mode_activated(self, index: int):
+        mode = self.monitor_mode_combo.itemData(index)
+        self._cfg["monitor_mode"] = mode if mode in ("voice", "mix") else "voice"
+        self._notify_changed()
+
+    def _on_monitor_device_activated(self, index: int):
+        name = self.monitor_device_combo.itemData(index)
+        self._cfg["monitor_device"] = str(name) if name else None
+        self._update_monitor_warning()
+        self._notify_changed()
+
+    def _on_auto_default_toggled(self, checked: bool):
+        if self._syncing:
+            return
+        try:
+            self.main._on_mixer_auto_default_toggled(bool(checked))
+        except Exception:
+            pass
+        self.refresh_default_mic_state()
+
+    def _on_restore_prev_clicked(self):
+        try:
+            self.main._restore_default_mic_manual()
+        except Exception:
+            pass
+        self.refresh_default_mic_state()
+
+    def _on_discard_session_clicked(self):
+        try:
+            self.main._discard_device_session()
+        except Exception:
+            pass
+        self.refresh_default_mic_state()
+
+    def _on_refresh_all_clicked(self):
+        try:
+            self.main._on_refresh_clicked()
+        except Exception:
+            pass
+
+    def _reset_eq(self):
+        for i in range(len(EQ_BANDS)):
+            _cfg_set(self._cfg, ("eq", "gains", i), 0.0)
+            self._set_param_value(("eq", "gains", i), 0.0)
+        self._notify_changed()
+
+    def _on_test_clicked(self):
+        try:
+            engine = self.main.engine
+            if not engine.is_open:
+                self._set_test_text(
+                    "Выход не открыт — выберите виртуальный выход и проверьте, что устройство доступно.", "error")
+                return
+            engine.play_test_tone()
+            name = self.main._current_device_name or "виртуальный выход"
+            self._set_test_text(
+                f"Тестовый тон 660 Гц отправлен в «{name}». Говорите в микрофон: индикатор «Микрофон» должен "
+                "двигаться, а в игре/записи — быть слышны тон и голос.",
+                "ok",
+            )
+            self.main._set_status(
+                "Тест: тон отправлен в выход. Проверьте индикатор микрофона и звук в игре/записи.",
+                "info", timeout=6000,
+            )
+        except Exception as exc:
+            self._set_test_text(f"Не удалось выполнить тест: {_short_error(exc)}", "error")
+
+    def _set_test_text(self, text: str, kind: str = "info"):
+        self._test_kind = kind
+        self.test_label.setStyleSheet(f"color: {_status_color(kind)}; font-size: 11px;")
+        self.test_label.setText(text)
+        self.test_label.setToolTip(text)
+
+    # ------------------------------------------------------------------
+    # Программное обновление состояния из MainWindow
+    # ------------------------------------------------------------------
+    def set_mic_devices(self, devices, target):
+        """Заполняет список микрофонов (физические устройства; кабели исключены)."""
+        physical = [d for d in (devices or []) if not d.get("virtual")]
+        names = [d["name"] for d in physical]
+        was_syncing = self._syncing
+        self._syncing = True
+        try:
+            combo = self.mic_combo
+            combo.blockSignals(True)
+            combo.clear()
+            for d in physical:
+                label = ("★ " if d.get("default") else "") + d["name"]
+                tip = d["name"] + ("\nМикрофон Windows по умолчанию" if d.get("default") else "")
+                combo.addItem(label, d["name"])
+                combo.setItemData(combo.count() - 1, tip, Qt.ItemDataRole.ToolTipRole)
+            if target and target in names:
+                combo.setCurrentIndex(names.index(target))
+            elif target:
+                combo.addItem(f"⚠ {target} — не найден", target)
+                combo.setCurrentIndex(combo.count() - 1)
+            elif not physical:
+                combo.addItem("— физический микрофон не найден —", None)
+            combo.blockSignals(False)
+        finally:
+            self._syncing = was_syncing
+        self._update_enabled_states()
+
+    def set_mic_status(self, text: str, kind: str = "info"):
+        self._mic_status_text = text or ""
+        self._mic_status_kind = kind
+        self.mic_status.setStyleSheet(f"color: {_status_color(kind)}; font-size: 11px;")
+        self.mic_status.setText(self._mic_status_text)
+        self.mic_status.setToolTip(self._mic_status_text)
+
+    def set_monitor_status(self, text: str, kind: str = "info"):
+        self._monitor_status_text = text or ""
+        self._monitor_status_kind = kind
+        self.monitor_status.setStyleSheet(f"color: {_status_color(kind)}; font-size: 11px;")
+        self.monitor_status.setText(self._monitor_status_text)
+        self.monitor_status.setToolTip(self._monitor_status_text)
+
+    def force_monitor_off(self, text: str):
+        was = self._syncing
+        self._syncing = True
+        try:
+            self._cfg["monitor_enabled"] = False
+            self._set_check(("monitor_enabled",), False)
+        finally:
+            self._syncing = was
+        self.set_monitor_status(text, "warn")
+        self._update_enabled_states()
+
+    def _populate_output_combo(self):
+        main = self.main
+        combo = self.output_combo
+        combo.blockSignals(True)
+        combo.clear()
+        devices = main.devices or []
+        for d in devices:
+            combo.addItem(("★  " if d.get("virtual") else "") + d["name"], d["name"])
+        names = [d["name"] for d in devices]
+        cur = main._current_device_name
+        if cur and cur in names:
+            combo.setCurrentIndex(names.index(cur))
+        elif not devices:
+            combo.addItem("— устройства вывода не найдены —", None)
+        combo.blockSignals(False)
+        combo.setEnabled(bool(devices))
+
+    def _populate_monitor_devices(self):
+        main = self.main
+        combo = self.monitor_device_combo
+        out_name = main._current_device_name
+        cands = [d for d in (main.devices or []) if not d.get("virtual") and d["name"] != out_name]
+        cands.sort(key=lambda d: (not d.get("default"), d["name"].lower()))
+        self._monitor_candidates = [d["name"] for d in cands]
+        combo.blockSignals(True)
+        combo.clear()
+        for d in cands:
+            combo.addItem(d["name"], d["name"])
+        saved = self._cfg.get("monitor_device")
+        names = list(self._monitor_candidates)
+        if saved and saved in names:
+            combo.setCurrentIndex(names.index(saved))
+        elif saved:
+            combo.addItem(f"⚠ {saved} — не найдено", saved)
+            combo.setCurrentIndex(combo.count() - 1)
+        elif not names:
+            combo.addItem("— нет доступных устройств (нужны наушники или колонки) —", None)
+        combo.blockSignals(False)
+
+    def refresh_devices(self):
+        """Вызывается MainWindow после обновления списка устройств вывода."""
+        was = self._syncing
+        self._syncing = True
+        try:
+            self._populate_output_combo()
+            self._populate_monitor_devices()
+        finally:
+            self._syncing = was
+        self.refresh_default_mic_state()
+        self._update_monitor_warning()
+        self._update_output_status_text()
+        self._update_enabled_states()
+
+    def refresh_output_state(self):
+        self._populate_output_combo()
+        self._update_output_status_text()
+        self._populate_monitor_devices()
+        self._update_enabled_states()
+
+    def on_output_changed(self):
+        """Вызывается MainWindow после смены основного вывода."""
+        was = self._syncing
+        self._syncing = True
+        try:
+            names = [d["name"] for d in (self.main.devices or [])]
+            cur = self.main._current_device_name
+            if cur in names:
+                self.output_combo.setCurrentIndex(names.index(cur))
+            self._populate_monitor_devices()
+            need_notify = False
+            if self._cfg.get("monitor_enabled"):
+                saved = self._cfg.get("monitor_device")
+                if not saved or saved not in self._monitor_candidates:
+                    if self._monitor_candidates:
+                        self._cfg["monitor_device"] = self._monitor_candidates[0]
+                        idx = self.monitor_device_combo.findData(self._monitor_candidates[0])
+                        if idx >= 0:
+                            self.monitor_device_combo.setCurrentIndex(idx)
+                        need_notify = True
+                    else:
+                        self._cfg["monitor_enabled"] = False
+                        self._set_check(("monitor_enabled",), False)
+                        need_notify = True
+        finally:
+            self._syncing = was
+        self._update_monitor_warning()
+        self._update_output_status_text()
+        self._update_enabled_states()
+        if need_notify:
+            self._notify_changed()
+
+    def refresh_all(self):
+        self.refresh_devices()
+        try:
+            self.set_sound_volume(int(self.main.volume_slider.value()))
+        except Exception:
+            pass
+        self._tick()
+
+    def refresh_default_mic_state(self):
+        main = self.main
+        auto = bool(getattr(main, "_auto_default_mic", False))
+        cb = self.auto_default_check
+        cb.blockSignals(True)
+        cb.setChecked(auto)
+        cb.blockSignals(False)
+
+        sess = getattr(main, "_device_session", None)
+        has_session = False
+        vname = ""
+        try:
+            has_session = bool(sess is not None and sess.has_session())
+            if has_session:
+                vname = sess.virtual_name() or ""
+        except Exception:
+            has_session = False
+        eid, mic_name = None, None
+        try:
+            eid, mic_name = main._virtual_mic_target()
+        except Exception:
+            pass
+        target_name = vname or mic_name or getattr(main, "_default_mic_name", "") or "виртуальный кабель"
+
+        if has_session:
+            text = (
+                f"Сейчас запись Windows переключена на «{target_name}» (роли: обычные приложения, мультимедиа, связь). "
+                "При выходе из LoudPad прежние устройства восстанавливаются."
+            )
+            if not auto:
+                text += " Автопереключение при следующем запуске выключено."
+            kind = "ok"
+        elif auto:
+            if eid:
+                text = (
+                    f"Автопереключение включено: при запуске запись Windows переключится на «{mic_name}» "
+                    "для всех трёх ролей и вернётся к прежним устройствам при выходе."
+                )
+                kind = "info"
+            else:
+                text = (
+                    "Автопереключение включено, но виртуальный микрофон не найден. Проверьте, что виртуальный "
+                    "аудиокабель установлен и включён."
+                )
+                kind = "warn"
+        else:
+            text = (
+                "Автопереключение выключено: устройства записи Windows не изменяются. Включите его, чтобы игры "
+                "без выбора микрофона слышали голос и звуки через виртуальный кабель."
+            )
+            kind = "info"
+        self.default_mic_desc.setStyleSheet(f"color: {_status_color(kind if kind != 'ok' else 'info')}; font-size: 11px;")
+        self.default_mic_desc.setText(text)
+        self.default_mic_desc.setToolTip(text)
+        self.restore_prev_btn.setEnabled(has_session)
+        self.discard_session_btn.setEnabled(has_session)
+        self.auto_default_check.setEnabled(True)
+
+    def sync_auto_default_mic(self, enabled: bool):
+        self.auto_default_check.blockSignals(True)
+        self.auto_default_check.setChecked(bool(enabled))
+        self.auto_default_check.blockSignals(False)
+
+    def set_config(self, cfg: dict):
+        """Загружает настройки микшера в виджеты (без генерации событий)."""
+        was = self._syncing
+        self._syncing = True
+        try:
+            self._cfg = normalize_mixer_config(cfg, default_auto=bool((cfg or {}).get("auto_default_mic", True)))
+            # чекбоксы
+            for path, cb in self._checks.items():
+                cb.blockSignals(True)
+                cb.setChecked(bool(_cfg_get(self._cfg, path)))
+                cb.blockSignals(False)
+            # слайдеры
+            for path, entry in self._params.items():
+                try:
+                    value = float(_cfg_get(self._cfg, path))
+                except Exception:
+                    value = entry["lo"]
+                idx = int(round((value - entry["lo"]) / entry["step"]))
+                idx = max(0, min(entry["slider"].maximum(), idx))
+                entry["slider"].blockSignals(True)
+                entry["slider"].setValue(idx)
+                entry["slider"].blockSignals(False)
+                entry["label"].setText(entry["fmt"](entry["lo"] + idx * entry["step"]))
+            # комбобоксы
+            idx = self.ns_engine_combo.findData(self._cfg["noise_suppression"]["engine"])
+            self.ns_engine_combo.setCurrentIndex(idx if idx >= 0 else 0)
+            idx = self.monitor_mode_combo.findData(self._cfg["monitor_mode"])
+            self.monitor_mode_combo.setCurrentIndex(idx if idx >= 0 else 0)
+            self._populate_monitor_devices()
+            try:
+                self.set_sound_volume(int(self.main.volume_slider.value()))
+            except Exception:
+                pass
+        finally:
+            self._syncing = was
+        self._update_enabled_states()
+        self._update_monitor_warning()
+        self.refresh_default_mic_state()
+
+    def get_config(self) -> dict:
+        """Текущие настройки микшера (словарь схемы pads.json → mixer)."""
+        cfg = copy.deepcopy(self._cfg)
+        # Синхронизируем значения со слайдерами на случай программного изменения.
+        for path, entry in self._params.items():
+            value = entry["lo"] + int(entry["slider"].value()) * entry["step"]
+            _cfg_set(cfg, path, round(float(value), 3))
+        for path, cb in self._checks.items():
+            _cfg_set(cfg, path, bool(cb.isChecked()))
+        cfg["noise_suppression"]["engine"] = (
+            "spectral" if self.ns_engine_combo.currentData() == "spectral" else "rnnoise"
+        )
+        mode = self.monitor_mode_combo.currentData()
+        cfg["monitor_mode"] = mode if mode in ("voice", "mix") else "voice"
+        dev = self.monitor_device_combo.currentData()
+        if dev:
+            cfg["monitor_device"] = str(dev)
+        cfg["limiter"]["enabled"] = True
+        return cfg
+
+    # ------------------------------------------------------------------
+    # Доступность элементов и подсказки
+    # ------------------------------------------------------------------
+    def _update_enabled_states(self):
+        cfg = self._cfg
+        mixer_on = bool(cfg.get("enabled", True))
+        proc_on = bool(cfg.get("processing_enabled", True)) and mixer_on
+
+        self.mic_combo.setEnabled(mixer_on and self.mic_combo.count() > 0)
+        self.mic_refresh_btn.setEnabled(mixer_on)
+        for path in (("mic_volume",),):
+            entry = self._params.get(path)
+            if entry:
+                entry["slider"].setEnabled(mixer_on)
+        self.processing_check.setEnabled(mixer_on)
+        self.ns_check.setEnabled(proc_on)
+        ns_on = proc_on and bool(cfg["noise_suppression"].get("enabled", True))
+        self.ns_engine_combo.setEnabled(ns_on)
+        self._set_slider_enabled(("noise_suppression", "strength"), ns_on)
+        self.gate_check.setEnabled(proc_on)
+        gate_on = proc_on and bool(cfg["noise_gate"].get("enabled", True))
+        for name in ("threshold_db", "attack_ms", "hold_ms", "release_ms", "range_db"):
+            self._set_slider_enabled(("noise_gate", name), gate_on)
+        self.eq_check.setEnabled(proc_on)
+        eq_on = proc_on and bool(cfg["eq"].get("enabled", False))
+        self.eq_reset_btn.setEnabled(eq_on)
+        for i in range(len(EQ_BANDS)):
+            self._set_slider_enabled(("eq", "gains", i), eq_on)
+        self.comp_check.setEnabled(proc_on)
+        comp_on = proc_on and bool(cfg["compressor"].get("enabled", True))
+        for name in ("threshold_db", "ratio", "attack_ms", "release_ms", "makeup_db"):
+            self._set_slider_enabled(("compressor", name), comp_on)
+
+        mon_on = bool(cfg.get("monitor_enabled", False))
+        self.monitor_check.setEnabled(mixer_on)
+        self.monitor_mode_combo.setEnabled(mixer_on and mon_on)
+        self.monitor_device_combo.setEnabled(mixer_on and mon_on)
+        self._set_slider_enabled(("monitor_volume",), mixer_on and mon_on)
+
+    def _set_slider_enabled(self, path, enabled: bool):
+        entry = self._params.get(tuple(path))
+        if entry is not None:
+            entry["slider"].setEnabled(bool(enabled))
+
+    def _update_monitor_warning(self):
+        warn = False
+        text = ""
+        if self._cfg.get("monitor_enabled"):
+            dev = self.monitor_device_combo.currentData() or self._cfg.get("monitor_device")
+            mic = getattr(self.main, "_mic_device_name", None)
+            if dev and mic and _same_hardware_name(str(dev), str(mic)):
+                warn = True
+                text = (
+                    "Внимание: устройство мониторинга и микрофон относятся к одной гарнитуре. "
+                    "Слушайте в наушниках и не завышайте громкость мониторинга — иначе возможна акустическая обратная связь."
+                )
+        self.monitor_warn.setText(text)
+        self.monitor_warn.setVisible(warn)
+
+    def _update_output_status_text(self, snap: dict | None = None):
+        main = self.main
+        snap = snap if isinstance(snap, dict) and snap else (self._last_snap or {})
+        name = main._current_device_name
+        open_ = bool(snap.get("output_open")) if snap else False
+        kind = "info"
+        if not name:
+            text = "Выход не выбран. Подключите виртуальный аудиокабель и нажмите ↻."
+            kind = "warn"
+        elif open_:
+            dev = next((d for d in (main.devices or []) if d["name"] == name), None)
+            virtual = bool(dev and dev.get("virtual"))
+            mic_expected = _expected_mic_name(name) if virtual else None
+            if virtual and mic_expected:
+                text = (
+                    f"Подключён: «{name}». В игре, Discord или Telegram выберите микрофон «{mic_expected}» "
+                    "(или включите переключение микрофона Windows ниже)."
+                )
+                kind = "ok"
+            elif virtual:
+                text = f"Подключён: «{name}». В игре выберите микрофон этого виртуального кабеля."
+                kind = "ok"
+            else:
+                text = (
+                    f"Подключён: «{name}» — это обычный вывод (колонки/наушники), а не виртуальный кабель. "
+                    "Для передачи голоса и звуков в игру выберите ★-устройство виртуального кабеля."
+                )
+                kind = "warn"
+        else:
+            err = getattr(main, "_open_error", None) or snap.get("error") or ""
+            if err:
+                text = f"Не удалось открыть «{name}»: {err}. Проверьте кабель и нажмите ↻ или выберите другой выход."
+            else:
+                text = f"Выход «{name}» сейчас не открыт. Проверьте устройство и нажмите ↻."
+            kind = "error"
+        self.output_status.setStyleSheet(f"color: {_status_color(kind)}; font-size: 11px;")
+        self.output_status.setText(text)
+        self.output_status.setToolTip(text)
+
+    def _apply_static_styles(self):
+        p = _ACTIVE_PALETTE
+        self.mic_dot.setStyleSheet(f"color: {p['text_faint']}; font-size: 13px;")
+        self.set_mic_status(self._mic_status_text or "Микрофон не выбран.", self._mic_status_kind)
+        self.set_monitor_status(self._monitor_status_text, self._monitor_status_kind)
+        self.diag_label.setStyleSheet(f"color: {p['text_faint']}; font-size: 11px;")
+        self._set_test_text(self.test_label.text(), self._test_kind or "info")
+
+    def on_theme_changed(self):
+        """Тема сменилась: перекрашиваем индикаторы и статусные строки."""
+        self._apply_static_styles()
+        self.refresh_default_mic_state()
+        self._update_output_status_text()
+        for w in (self.mic_meter, self.sounds_meter, self.master_meter):
+            w.update()
+        self._tick()
+
+    # ------------------------------------------------------------------
+    # Периодическое обновление индикаторов
+    # ------------------------------------------------------------------
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._timer.isActive():
+            self._timer.start()
+        QTimer.singleShot(0, self._tick)
+
+    def hideEvent(self, event):
+        self._timer.stop()
+        super().hideEvent(event)
+
+    def shutdown(self):
+        try:
+            self._timer.stop()
+        except Exception:
+            pass
+
+    def _tick(self):
+        try:
+            snap = self.main.engine.get_meters()
+        except Exception:
+            return
+        if not isinstance(snap, dict):
+            return
+        self._last_snap = snap
+        p = _ACTIVE_PALETTE
+        cfg = self._cfg
+        mixer_on = bool(cfg.get("enabled", True))
+        proc_on = mixer_on and bool(cfg.get("processing_enabled", True))
+
+        # --- уровни ---
+        self.mic_meter.set_level(snap.get("voice_peak_db", -120.0), False)
+        self.sounds_meter.set_level(snap.get("sounds_peak_db", -120.0), False)
+        clip_now = bool(snap.get("master_clipped")) or bool(snap.get("limiter_engaged"))
+        self.master_meter.set_level(snap.get("master_peak_db", -120.0), clip_now)
+
+        # --- микрофон: индикатор наличия сигнала ---
+        running = snap.get("state") == "running"
+        in_db = float(snap.get("input_peak_db", -120.0) or -120.0)
+        if running and in_db > -55.0:
+            dot_color = p["accent"]
+        elif running:
+            dot_color = p["ok"]
+        else:
+            dot_color = p["text_faint"]
+        self.mic_dot.setStyleSheet(f"color: {dot_color}; font-size: 13px;")
+        self.mic_dot.setToolTip(
+            ("Микрофон работает" + (" — есть сигнал" if in_db > -55.0 else " — сигнал слабый/тишина"))
+            if running else "Микрофон не активен"
+        )
+
+        # --- звуки / мастер: краткие подписи ---
+        playing = int(snap.get("playing", 0) or 0)
+        self.sounds_info.setText(f"играет слотов: {playing}" if playing else "тишина")
+        gr = float(snap.get("limiter_gr_db", 0.0) or 0.0)
+        engaged = bool(snap.get("limiter_engaged"))
+        if engaged:
+            lim_text = f"лимитер: −{max(gr, 0.1):.1f} дБ"
+            lim_kind = "warn"
+        else:
+            lim_text = "лимитер: запас в норме"
+            lim_kind = "ok"
+        self.master_info.setStyleSheet(f"color: {_status_color(lim_kind)}; font-size: 11px;")
+        self.master_info.setText(lim_text)
+        self.limiter_state.setStyleSheet(f"color: {_status_color(lim_kind)}; font-size: 12px;")
+        self.limiter_state.setText(("Срабатывает: −%.1f дБ" % max(gr, 0.1)) if engaged else "Запас в норме")
+        if engaged:
+            self.limiter_live.setStyleSheet(f"color: {_status_color('warn')}; font-size: 11px;")
+            self.limiter_live.setText(
+                f"Лимитер снижает усиление на {max(gr, 0.1):.1f} дБ — сумма голоса и звуков превысила потолок; "
+                "перегрузки на выходе нет."
+            )
+        else:
+            self.limiter_live.setStyleSheet(f"color: {_status_color('info')}; font-size: 11px;")
+            self.limiter_live.setText(
+                "Лимитер включён всегда: он не даёт сумме голоса и звуков перегрузить виртуальный выход."
+            )
+
+        # --- шумоподавление ---
+        ns_cfg = cfg["noise_suppression"]
+        ns_on = proc_on and bool(ns_cfg.get("enabled", True)) and float(ns_cfg.get("strength", 0.0)) > 0.0
+        active_engine = str(snap.get("ns_engine", "off") or "off")
+        if not ns_on:
+            self.ns_live.setText("Выключено — голос проходит без шумоподавления.")
+            self.ns_live.setStyleSheet(f"color: {_status_color('info')}; font-size: 11px;")
+        elif not running:
+            self.ns_live.setText("Ожидает микрофон…")
+            self.ns_live.setStyleSheet(f"color: {_status_color('info')}; font-size: 11px;")
+        elif active_engine == "rnnoise":
+            vad = max(0.0, min(1.0, float(snap.get("vad", 0.0) or 0.0)))
+            self.ns_live.setText(f"Активно: RNNoise (rnnoise.dll) · вероятность речи {vad * 100:.0f} %")
+            self.ns_live.setStyleSheet(f"color: {_status_color('ok')}; font-size: 11px;")
+        elif active_engine == "spectral":
+            why = " (RNNoise недоступен или частота микрофона не 48 кГц)" if ns_cfg.get("engine") == "rnnoise" else ""
+            self.ns_live.setText(f"Активно: встроенное спектральное · сила {float(ns_cfg.get('strength', 0.0)):.0f} %{why}")
+            self.ns_live.setStyleSheet(f"color: {_status_color('ok')}; font-size: 11px;")
+        else:
+            self.ns_live.setText("—")
+            self.ns_live.setStyleSheet(f"color: {_status_color('info')}; font-size: 11px;")
+
+        # --- гейт ---
+        if proc_on and cfg["noise_gate"].get("enabled", True) and running:
+            if snap.get("gate_open"):
+                self.gate_state.setText("открыт")
+                self.gate_state.setStyleSheet(f"color: {_status_color('ok')};")
+            else:
+                self.gate_state.setText("закрыт")
+                self.gate_state.setStyleSheet(f"color: {_status_color('warn')};")
+        else:
+            self.gate_state.setText("—")
+            self.gate_state.setStyleSheet(f"color: {_status_color('info')};")
+
+        # --- компрессор ---
+        if proc_on and cfg["compressor"].get("enabled", True) and running:
+            cgr = max(0.0, float(snap.get("compressor_gr_db", 0.0) or 0.0))
+            self.comp_live.setText(f"GR: {cgr:.1f} дБ")
+            self.comp_live.setStyleSheet(
+                f"color: {_status_color('warn' if cgr > 0.05 else 'ok')};"
+            )
+        else:
+            self.comp_live.setText("GR: —")
+            self.comp_live.setStyleSheet(f"color: {_status_color('info')};")
+
+        # --- статусы выхода / монитора / диагностика ---
+        self._update_output_status_text(snap)
+        if cfg.get("monitor_enabled") and snap.get("monitor_active"):
+            if self._monitor_status_kind == "error":
+                self.set_monitor_status(f"Мониторинг включён: «{snap.get('monitor_device', '')}».", "ok")
+        lat = float(snap.get("latency_ms", 0.0) or 0.0)
+        out_lat = float(snap.get("output_latency_ms", 0.0) or 0.0)
+        under = int(snap.get("underruns", 0) or 0)
+        over = int(snap.get("overflows", 0) or 0)
+        xr = int(snap.get("xruns_out", 0) or 0) + int(snap.get("xruns", 0) or 0)
+        load = float(snap.get("callback_load", 0.0) or 0.0) * 100.0
+        rn = "RNNoise: найден" if snap.get("rnnoise_available") else "RNNoise: не найден (спектральное ШП)"
+        self.diag_label.setText(
+            f"Задержка тракта: ~{lat:.0f} мс (выход ≈ {out_lat:.0f} мс) · underrun: {under} · overflow: {over} · "
+            f"xrun: {xr} · нагрузка аудиоколбэка: {load:.1f} % · {rn}"
+        )
+
+
 class MainWindow(QMainWindow):
     hotkeyPressed = pyqtSignal(int)     # из низкоуровневого хука клавиатуры
 
@@ -2130,24 +3912,46 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("LoudPad — звуки в микрофон")
         self.setAcceptDrops(True)
-        self.resize(920, 650)
-        self.setMinimumSize(680, 500)
+        self.resize(960, 680)
+        self.setMinimumSize(720, 520)
 
         self.bridge = EngineBridge()
-        self.engine = AudioEngine()
+        self.engine = AudioEngine([RESOURCE_DIR, APP_DIR])
         self.engine.on_finished = self.bridge.finished.emit
+        self.engine.on_mic_event = self.bridge.micEvent.emit
+        self.engine.on_monitor_event = self.bridge.monitorEvent.emit
         self.bridge.finished.connect(self._on_voice_finished)
+        self.bridge.micEvent.connect(self._on_mic_event)
+        self.bridge.monitorEvent.connect(self._on_monitor_event)
         self.hotkeyPressed.connect(self._on_hook_hotkey, Qt.ConnectionType.QueuedConnection)
 
         self.devices = []
+        self.mic_devices = []
         self.pads = [self._make_empty_pad() for _ in range(SLOTS)]
         self.buttons = []
         self._current_device_name = None
+        self._mic_device_name = None
         self._open_error = None
         self._last_dir = SOUNDS_DIR
         self._default_mic_enabled = False
+        self._auto_default_mic = True
         self._default_mic_prev = {}
+        self._legacy_default_mic_prev = {}
         self._default_mic_name = ""
+        self._mixer_cfg = default_mixer_config()
+        self._config_load_error = None
+        self._config_backup_name = None
+        self._migrated_from_version = None
+        self._migration_backup_done = False
+        self._device_session = None
+        self._direct_device_changes = False
+        self._output_retry_at = 0.0
+        self._mic_retry_at = 0.0
+        self._mic_test_started = 0.0
+        self._mic_test_peak = -120.0
+        self._startup_notices = []
+        self._startup_done = False
+        self._default_mic_target_id = ""
         self._rage_mode = False
         self._capture_slot = None
         self._registered = {}        # slot -> id глобальной горячей клавиши
@@ -2172,6 +3976,15 @@ class MainWindow(QMainWindow):
         self._status_timer.setSingleShot(True)
         self._status_timer.timeout.connect(self._restore_status)
 
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(350)
+        self._save_timer.timeout.connect(self._save_config)
+
+        self._health_timer = QTimer(self)
+        self._health_timer.setInterval(1500)
+        self._health_timer.timeout.connect(self._health_tick)
+
         self._build_ui()
         self._load_settings()
         for i in range(SLOTS):
@@ -2182,6 +3995,7 @@ class MainWindow(QMainWindow):
         QApplication.instance().installNativeEventFilter(self._hotkey_filter)
         self._install_keyboard_hook()
 
+        self._init_device_manager()
         self._refresh_devices()
         self._apply_all_hotkeys()
         self._restore_status()
@@ -2192,12 +4006,10 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
-        if self._default_mic_enabled:
-            ok, msg = self._enable_default_mic(save=True, announce=False)
-            if not ok:
-                self._default_mic_enabled = False
-                self._save_config()
-                self._set_status(msg, "warn", timeout=7000)
+        # Микшер: восстановление после падения, запуск микрофона, авто-смена
+        # микрофона Windows (только после успешного открытия аудиотракта).
+        self._startup_mixer_setup()
+        self._health_timer.start()
 
         missing = sum(1 for p in self.pads if p.get("path") and p.get("missing"))
         if missing:
@@ -2205,6 +4017,9 @@ class MainWindow(QMainWindow):
                 f"Не найдено файлов: {missing}. Нажмите на такой слот, чтобы выбрать звук заново.",
                 "warn", timeout=7000,
             )
+
+        if self._config_load_error:
+            QTimer.singleShot(300, self._show_config_load_error)
 
         # Одноразовое предложение зимней темы (после обновления или первого запуска).
         QTimer.singleShot(450, self._maybe_show_winter_promo)
@@ -2278,6 +4093,20 @@ class MainWindow(QMainWindow):
         header.addWidget(self.refresh_btn)
         root.addLayout(header)
 
+        # Вкладки: «Звуковая панель» (прежний интерфейс) и «Микшер».
+        self.tabs = QTabWidget()
+        self.tabs.setObjectName("mainTabs")
+        self.tabs.setDocumentMode(True)
+        self.tabs.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.tabs.setCursor(Qt.CursorShape.PointingHandCursor)
+        panel_page = QWidget()
+        panel_page.setObjectName("tabPage")
+        panel_root = QVBoxLayout(panel_page)
+        panel_root.setContentsMargins(0, 10, 0, 0)
+        panel_root.setSpacing(10)
+        root.addWidget(self.tabs, 1)
+        self.tabs.addTab(panel_page, "Звуковая панель")
+
         # Карточка управления: громкость, подсказка, рейдж, стоп
         self.controls_card = QFrame()
         self.controls_card.setObjectName("card")
@@ -2320,7 +4149,7 @@ class MainWindow(QMainWindow):
         self.stop_btn.setToolTip("Остановить все звуки (Esc)")
         self.stop_btn.clicked.connect(lambda: self._stop_all())
         controls.addWidget(self.stop_btn)
-        root.addWidget(self.controls_card)
+        panel_root.addWidget(self.controls_card)
 
         # Сетка слотов
         self.grid = QGridLayout()
@@ -2337,7 +4166,11 @@ class MainWindow(QMainWindow):
             self.grid.addWidget(btn, row, col)
             self.grid.setColumnStretch(col, 1)
             self.grid.setRowStretch(row, 1)
-        root.addLayout(self.grid, 1)
+        panel_root.addLayout(self.grid, 1)
+
+        # Вкладка «Микшер»: голос гарнитуры + звуки → один виртуальный микрофон.
+        self.mixer_panel = MixerPanel(self)
+        self.tabs.addTab(self.mixer_panel, "Микшер")
 
         # Строка состояния
         self.status_label = QLabel()
@@ -2394,6 +4227,9 @@ class MainWindow(QMainWindow):
                 snow.stop()
         for btn in getattr(self, "buttons", []):
             btn.update()
+        panel = getattr(self, "mixer_panel", None)
+        if panel is not None:
+            panel.on_theme_changed()
         if hasattr(self, "status_label"):
             if getattr(self, "_capture_slot", None) is not None and self.status_label.text():
                 self.status_label.setStyleSheet(
@@ -2502,22 +4338,30 @@ class MainWindow(QMainWindow):
         chosen = self.devices[target]["name"] if target is not None else None
         changed = chosen != self._current_device_name
         if target is not None:
-            self._open_device(target)
+            ok = self._open_device(target)
             if changed:
                 self._save_config()
+            if changed and ok and getattr(self, "_startup_done", False):
+                if self._auto_default_mic and self._path_ok_for_default_mic():
+                    self._apply_default_mic_for_output(announce=False, save=True)
         else:
             self.engine.close()
             self._clear_playing_state()
             self._current_device_name = None
             self._open_error = None
+        if hasattr(self, "mixer_panel"):
+            self.mixer_panel.refresh_devices()
 
     def _open_device(self, combo_index: int) -> bool:
+        if combo_index is None or not (0 <= combo_index < len(self.devices)):
+            return False
         d = self.devices[combo_index]
         self._clear_playing_state()
         self._current_device_name = d["name"]
         self._open_error = None
         try:
             self.engine.open_device(d["index"])
+            self._output_retry_at = 0.0
             return True
         except Exception as exc:
             self._open_error = _short_error(exc)
@@ -2526,12 +4370,31 @@ class MainWindow(QMainWindow):
     def _on_device_changed(self, index: int):
         if self._loading or index < 0 or index >= len(self.devices):
             return
-        self._open_device(index)
+        ok = self._open_device(index)
         self._restore_status()
         self._save_config()
+        if getattr(self, "_startup_done", False):
+            if ok and self._auto_default_mic and self._path_ok_for_default_mic():
+                self._apply_default_mic_for_output(announce=False, save=True)
+            self._apply_monitor_state()
+            self.mixer_panel.on_output_changed()
+
+    def _set_output_by_name(self, name: str):
+        idx = next((i for i, d in enumerate(self.devices) if d["name"] == name), None)
+        if idx is None:
+            self.mixer_panel.on_output_changed()
+            return
+        if idx != self.device_combo.currentIndex():
+            self.device_combo.setCurrentIndex(idx)
+        else:
+            self.mixer_panel.on_output_changed()
 
     def _on_refresh_clicked(self):
         self._refresh_devices()
+        self._refresh_mic_devices(restart=False)
+        if getattr(self, "_startup_done", False):
+            self._restart_lost_streams(force=True)
+        self.mixer_panel.refresh_all()
         if self.devices and self._open_error is None:
             self._set_status("Список устройств обновлён.", "info", timeout=1800)
         else:
@@ -2539,8 +4402,314 @@ class MainWindow(QMainWindow):
         self._save_config()
 
     # ------------------------------------------------------------------
-    # Микрофон Windows по умолчанию (для игр без настройки ввода)
+    # Микшер: связь интерфейса с аудиодвижком
     # ------------------------------------------------------------------
+    def _on_volume_changed(self, value: int):
+        self.volume_label.setText(f"{int(value)}%")
+        self.engine.set_gain(max(0.0, min(1.0, value / 100.0)))
+        if hasattr(self, "mixer_panel"):
+            self.mixer_panel.set_sound_volume(int(value))
+        if getattr(self, "_startup_done", False):
+            self._push_mixer_config()
+
+    def _probe_rnnoise(self) -> tuple[bool, str]:
+        """Доступна ли нативная библиотека RNNoise (для подсказки в интерфейсе)."""
+        try:
+            path = find_rnnoise_dll([RESOURCE_DIR, APP_DIR,
+                                     os.path.dirname(os.path.abspath(__file__))])
+            return (bool(path), path or "")
+        except Exception:
+            return False, ""
+
+    def _push_mixer_config(self):
+        """Передаёт текущие настройки микшера в аудиодвижок."""
+        try:
+            gain = max(0.0, min(1.0, self.volume_slider.value() / 100.0))
+            params = build_engine_params(self._mixer_cfg, gain)
+            self.engine.configure_mixer(params)
+        except Exception:
+            pass
+
+    def _schedule_save(self):
+        if hasattr(self, "_save_timer"):
+            self._save_timer.start()
+
+    def _refresh_mic_devices(self, keep_name: bool = True, announce: bool = False,
+                             restart: bool = True) -> bool:
+        """Обновляет список микрофонов и при необходимости перезапускает поток."""
+        try:
+            self.mic_devices = list_input_devices()
+        except Exception:
+            self.mic_devices = []
+        # Виртуальные кабели (CABLE Output, Line 1 и т. п.) в качестве источника
+        # голоса не предлагаются: иначе голос уходил бы в петлю сам на себя.
+        physical = [d for d in self.mic_devices if not d.get("virtual")]
+        names = [d["name"] for d in physical]
+        wanted = self._mic_device_name if keep_name else self._mixer_cfg.get("mic_device")
+        target = None
+        if wanted and wanted in names:
+            target = wanted
+        elif self._mixer_cfg.get("mic_device") in names:
+            target = self._mixer_cfg["mic_device"]
+        if target is None:
+            pref = (
+                next((d for d in physical if d.get("default")), None)
+                or (physical[0] if physical else None)
+            )
+            target = pref["name"] if pref else None
+        changed = target != self._mic_device_name
+        self._mic_device_name = target
+        if target is not None and self._mixer_cfg.get("mic_device") != target:
+            self._mixer_cfg["mic_device"] = target
+            changed = True
+        if hasattr(self, "mixer_panel"):
+            self.mixer_panel.set_mic_devices(self.mic_devices, target)
+        if changed and keep_name is not None and self._startup_done and restart and target:
+            self._start_selected_mic(announce=announce)
+        if announce:
+            self._set_status(
+                f"Найдено микрофонов: {len(self.mic_devices)}."
+                + (f" Выбран «{target}»." if target else " Микрофон не найден."),
+                "info" if target else "warn", timeout=3200,
+            )
+        return bool(target)
+
+    def _on_mixer_mic_selected(self, name: str):
+        physical_names = [d["name"] for d in self.mic_devices if not d.get("virtual")]
+        name = name if name in physical_names else None
+        if name is None:
+            # Виртуальный кабель или неизвестное устройство выбрать микрофоном нельзя.
+            self.mixer_panel.set_mic_devices(self.mic_devices, self._mic_device_name)
+            return
+        if name == self._mic_device_name:
+            self._push_mixer_config()
+            return
+        self._mic_device_name = name
+        self._mixer_cfg["mic_device"] = name
+        self._schedule_save()
+        self._start_selected_mic(announce=True)
+
+    def _on_mixer_changed(self, cfg: dict):
+        """Любое изменение настроек на вкладке «Микшер»."""
+        old_enabled = bool(self._mixer_cfg.get("enabled", True))
+        self._mixer_cfg = normalize_mixer_config(cfg, default_auto=self._auto_default_mic)
+        self._mixer_cfg["auto_default_mic"] = bool(self._auto_default_mic)
+        self._push_mixer_config()
+        enabled = bool(self._mixer_cfg["enabled"])
+        if enabled != old_enabled:
+            if enabled:
+                self._start_selected_mic(announce=False)
+            else:
+                self.engine.stop_microphone()
+                self.mixer_panel.set_mic_status("Микшер выключен — голос не передаётся, звуки работают как раньше.", "info")
+                self._set_status("Микшер выключен: в кабель идут только звуки слотов.", "info", timeout=3500)
+        self._apply_monitor_state()
+        self._schedule_save()
+
+    def _apply_monitor_state(self):
+        """Включает/выключает/переключает мониторинг по текущим настройкам."""
+        cfg = self._mixer_cfg
+        want = bool(cfg.get("monitor_enabled", False)) and bool(cfg.get("enabled", True))
+        panel = self.mixer_panel
+        if not want:
+            self.engine.clear_monitor_request()
+            panel.set_monitor_status("Мониторинг выключен.", "info")
+            return
+        dev_name = cfg.get("monitor_device")
+        if not dev_name:
+            panel.set_monitor_status("Выберите устройство мониторинга (наушники).", "warn")
+            return
+        dev = next((d for d in self.devices if d["name"] == dev_name), None)
+        if dev is None:
+            panel.set_monitor_status(f"Устройство мониторинга «{dev_name}» не найдено.", "warn")
+            return
+        if dev_name == self._current_device_name:
+            panel.set_monitor_status("Мониторинг не может идти в основной выход (петля). Выберите наушники.", "warn")
+            return
+        if dev.get("virtual"):
+            panel.set_monitor_status("Виртуальный кабель нельзя использовать для мониторинга.", "warn")
+            return
+        volume = float(cfg.get("monitor_volume", 80.0)) / 100.0
+        mode = cfg.get("monitor_mode", "voice")
+        ok, msg = self.engine.set_monitor(dev["index"], volume, mode)
+        if ok:
+            panel.set_monitor_status(msg, "ok")
+        else:
+            panel.set_monitor_status("Мониторинг не запущен: " + msg, "error")
+
+    def _on_monitor_event(self, kind: str, message: str):
+        if kind == "error":
+            self.engine.stop_monitor()
+            self._mixer_cfg["monitor_enabled"] = False
+            self.mixer_panel.force_monitor_off("Мониторинг остановлен: " + message)
+            self._set_status("Мониторинг остановлен: " + message, "warn", timeout=6000)
+            self._schedule_save()
+
+    def _start_selected_mic(self, announce: bool = True) -> bool:
+        if not self._mixer_cfg.get("enabled", True):
+            self.engine.stop_microphone()
+            self.mixer_panel.set_mic_status("Микшер выключен — микрофон не используется.", "info")
+            return False
+        name = self._mic_device_name
+        if not name:
+            self.engine.stop_microphone()
+            self.mixer_panel.set_mic_status("Физический микрофон не найден. Подключите гарнитуру и нажмите ↻.", "warn")
+            return False
+        dev = next((d for d in self.mic_devices if d["name"] == name), None)
+        if dev is None:
+            self._refresh_mic_devices(restart=False)
+            name = self._mic_device_name
+            dev = next((d for d in self.mic_devices if d["name"] == name), None)
+        if dev is None:
+            self.engine.stop_microphone()
+            self.mixer_panel.set_mic_status(f"Микрофон «{name}» не найден.", "warn")
+            return False
+        ok, msg = self.engine.start_microphone(dev["index"])
+        if ok:
+            self._mic_retry_at = 0.0
+            self.mixer_panel.set_mic_status(msg, "ok")
+            if announce:
+                self._set_status(msg, "ok", timeout=3500)
+        else:
+            panel_msg = f"Микрофон «{_short_device_name(name)}» недоступен: {msg}"
+            self.mixer_panel.set_mic_status(panel_msg, "error")
+            if announce:
+                self._set_status(panel_msg + " Звуки слотов продолжают работать.", "error", timeout=6000)
+            self._mic_retry_at = time.time() + 3.0
+        return ok
+
+    def _on_mic_event(self, kind: str, message: str):
+        if kind == "error":
+            self.engine.stop_microphone()
+            self._mic_retry_at = time.time() + 3.0
+            self.mixer_panel.set_mic_status("Микрофон отключён: " + message, "error")
+            self._set_status(
+                "Микрофон отключён (" + message + "). Звуки продолжают работать; "
+                "подключите гарнитуру — поток восстановится автоматически.",
+                "error", timeout=9000,
+            )
+
+    def _startup_mixer_setup(self):
+        recovery = {"status": "none", "message": ""}
+        if self._device_session is not None:
+            try:
+                recovery = self._device_session.recover_stale_session()
+            except Exception as exc:
+                recovery = {"status": "failed", "message": f"Ошибка проверки сессии устройств: {_short_error(exc)}"}
+        if recovery.get("message"):
+            self._startup_notices.append(recovery)
+        self._refresh_mic_devices(keep_name=False, restart=False)
+        self._push_mixer_config()
+        self._start_selected_mic(announce=False)
+        self._startup_done = True
+        self._apply_monitor_state()
+        if self._auto_default_mic:
+            if self._path_ok_for_default_mic():
+                ok, msg = self._apply_default_mic_for_output(announce=False, save=False)
+                if not ok and msg:
+                    self._startup_notices.append({"status": "warn", "message": msg})
+            else:
+                if self._open_error:
+                    why = "аудиовыход не открылся"
+                elif self._mixer_cfg.get("enabled", True) and self._mic_device_name:
+                    snap = self.engine.get_meters()
+                    why = "микрофон недоступен: " + str(snap.get("error") or "не открылся")
+                else:
+                    why = "виртуальный кабель не выбран"
+                self._startup_notices.append({
+                    "status": "warn",
+                    "message": "Устройство записи Windows не переключалось — " + why + ".",
+                })
+        shown_notice = False
+        for notice in reversed(self._startup_notices):
+            status = notice.get("status")
+            if status in ("restored", "partial", "failed", "cleared", "warn", "active-other"):
+                if status == "restored":
+                    kind = "ok"
+                elif status in ("cleared",):
+                    kind = "info"
+                else:
+                    kind = "warn"
+                self._set_status(notice.get("message", ""), kind, timeout=9000)
+                shown_notice = True
+                break
+        if not shown_notice and not self._config_load_error:
+            self._restore_status()
+        self.mixer_panel.refresh_all()
+
+    def _restart_lost_streams(self, force: bool = False):
+        """Watchdog: переподключает выход/микрофон, если устройство пропало и вернулось."""
+        now = time.time()
+        if self._current_device_name and not self.engine.is_open:
+            if force or now >= self._output_retry_at:
+                self._output_retry_at = now + 3.0
+                idx = next((i for i, d in enumerate(self.devices) if d["name"] == self._current_device_name), None)
+                if idx is None:
+                    self._refresh_devices()
+                    idx = next((i for i, d in enumerate(self.devices) if d["name"] == self._current_device_name), None)
+                if idx is not None and self._open_device(idx):
+                    self._output_retry_at = 0.0
+                    self._set_status(
+                        f"Аудиовыход снова подключён: «{self._current_device_name}».",
+                        "ok", timeout=4000,
+                    )
+                    self.mixer_panel.refresh_output_state()
+                    if self._auto_default_mic and self._path_ok_for_default_mic():
+                        self._apply_default_mic_for_output(announce=False, save=True)
+                elif self._open_error:
+                    self._set_status(
+                        f"Аудиовыход «{self._current_device_name}» недоступен: {self._open_error}. "
+                        "Звук и голос временно не передаются.",
+                        "error", timeout=6000,
+                    )
+        if (self._mixer_cfg.get("enabled", True) and self._mic_device_name
+                and getattr(self, "_startup_done", False)):
+            snap = self.engine.get_meters()
+            if snap.get("state") != "running":
+                if force or now >= self._mic_retry_at:
+                    self._mic_retry_at = now + 3.0
+                    try:
+                        fresh = list_input_devices()
+                    except Exception:
+                        fresh = []
+                    dev = next((d for d in fresh if d["name"] == self._mic_device_name), None)
+                    if dev is not None:
+                        ok, msg = self.engine.start_microphone(dev["index"])
+                        if ok:
+                            self._mic_retry_at = 0.0
+                            self.mixer_panel.set_mic_status("Микрофон снова подключён. " + msg, "ok")
+                            self._set_status(
+                                f"Микрофон снова подключён: «{_short_device_name(self._mic_device_name)}».",
+                                "ok", timeout=3500,
+                            )
+                        else:
+                            self.mixer_panel.set_mic_status("Микрофон недоступен: " + msg, "error")
+
+    def _health_tick(self):
+        try:
+            self._restart_lost_streams(force=False)
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # Микрофон Windows по умолчанию (Device Manager, все три роли)
+    # ------------------------------------------------------------------
+    def _init_device_manager(self):
+        class _Backend:
+            @staticmethod
+            def list_capture_endpoints():
+                return list_capture_endpoints()
+
+            @staticmethod
+            def get_default_capture(role):
+                return get_default_capture_endpoint_id(role)
+
+            @staticmethod
+            def set_default_capture(eid, roles):
+                set_default_capture_endpoint(eid, roles)
+
+        self._device_session = DeviceSessionManager(_Backend(), DEVICE_SESSION_PATH)
+
     def _virtual_mic_target(self):
         """(endpoint_id, имя) устройства записи виртуального кабеля для текущего вывода."""
         current = next(
@@ -2557,64 +4726,134 @@ class MainWindow(QMainWindow):
             return None, None
         return eid, (name or _expected_mic_name(current["name"]) or current["name"])
 
-    def _enable_default_mic(self, save: bool = True, announce: bool = True):
+    def _path_ok_for_default_mic(self) -> bool:
+        """Можно ли переключать устройство записи Windows: тракт уже проверен?"""
+        if not self.engine.is_open or self._open_error:
+            return False
+        d = next((x for x in self.devices if x["name"] == self._current_device_name), None)
+        if d is None or not d["virtual"]:
+            return False
+        if self._mixer_cfg.get("enabled", True) and self._mic_device_name:
+            snap = self.engine.get_meters()
+            if snap.get("state") != "running":
+                return False
+        eid, _name = self._virtual_mic_target()
+        return bool(eid)
+
+    def _apply_default_mic_for_output(self, announce: bool = True, save: bool = True):
+        if self._device_session is None:
+            return False, "Менеджер устройств ещё не готов."
         eid, mic_name = self._virtual_mic_target()
         if not eid:
-            return (
-                False,
-                "Виртуальный микрофон не найден. Проверьте, что виртуальный аудиокабель установлен и включён.",
-            )
-        try:
-            cur_console = get_default_capture_endpoint_id(0) or ""
-            cur_comms = get_default_capture_endpoint_id(2) or cur_console
-            prev = dict(self._default_mic_prev) if isinstance(self._default_mic_prev, dict) else {}
-            already = cur_console == eid or cur_comms == eid
-            if already and (prev.get("console") or prev.get("comms")):
-                pass        # сохраняем ранее запомненный прежний микрофон
-            else:
-                prev = {"console": cur_console, "comms": cur_comms}
-            set_default_capture_endpoint(eid, (0, 1, 2))
-        except Exception as exc:
-            return False, f"Не удалось сменить микрофон по умолчанию: {_short_error(exc)}"
+            msg = "Виртуальный микрофон не найден. Проверьте, что виртуальный аудиокабель установлен и включён."
+            if announce:
+                self._set_status(msg, "warn", timeout=6000)
+            return False, msg
+        ok, msg = self._device_session.apply(
+            eid, mic_name or "", fallback_previous=self._legacy_default_mic_prev,
+        )
+        if ok:
+            self._legacy_default_mic_prev = {}
+            self._default_mic_prev = self._device_session.previous_summary()
+            self._default_mic_name = mic_name or ""
+            self._default_mic_target_id = eid
+            self._default_mic_enabled = self._device_session.has_session()
+            if announce:
+                self._set_status(
+                    msg + " Игры без выбора микрофона будут использовать его.",
+                    "ok", timeout=6000,
+                )
+            if save:
+                self._schedule_save()
+        else:
+            if announce:
+                self._set_status(msg, "warn", timeout=7000)
+        if hasattr(self, "mixer_panel"):
+            self.mixer_panel.refresh_default_mic_state()
+        return ok, msg
 
-        self._default_mic_prev = prev
-        self._default_mic_enabled = True
-        self._default_mic_name = mic_name or ""
+    def _enable_default_mic(self, save: bool = True, announce: bool = True):
+        """Включает автопереключение и сразу назначает виртуальный микрофон."""
+        self._auto_default_mic = True
+        ok, msg = self._apply_default_mic_for_output(announce=False, save=False)
         if save:
             self._save_config()
-        msg = f"Микрофон Windows по умолчанию — «{mic_name or 'виртуальный кабель'}»."
         if announce:
-            self._set_status(msg + " Игры без выбора микрофона будут использовать его.", "ok", timeout=6000)
-        return True, msg
+            if ok:
+                self._set_status(msg + " Игры без выбора микрофона будут использовать его.", "ok", timeout=6000)
+            else:
+                self._set_status(msg, "warn", timeout=7000)
+        if hasattr(self, "mixer_panel"):
+            self.mixer_panel.sync_auto_default_mic(self._auto_default_mic)
+            self.mixer_panel.refresh_default_mic_state()
+        return ok, msg
 
     def _restore_default_mic(self):
         """Возвращает прежний микрофон по умолчанию. Возвращает (успех, текст)."""
-        prev = self._default_mic_prev if isinstance(self._default_mic_prev, dict) else {}
-        console = prev.get("console") or ""
-        comms = prev.get("comms") or console
-        target_id, _ = self._virtual_mic_target()
-        errors = []
-        try:
-            if console and console != target_id:
-                set_default_capture_endpoint(console, (0, 1))
-            if comms and comms != target_id:
-                set_default_capture_endpoint(comms, (2,))
-        except Exception as exc:
-            errors.append(_short_error(exc))
-        if errors:
-            return False, "Не удалось вернуть прежний микрофон: " + "; ".join(errors)
-        return True, "Прежний микрофон по умолчанию восстановлен."
+        if self._device_session is None:
+            return True, "Прежний микрофон восстанавливать не требуется."
+        ok, msg = self._device_session.restore()
+        self._default_mic_prev = self._device_session.previous_summary()
+        self._default_mic_enabled = self._device_session.has_session()
+        if ok:
+            self._default_mic_name = ""
+        if hasattr(self, "mixer_panel"):
+            self.mixer_panel.refresh_default_mic_state()
+        return ok, msg
 
     def _disable_default_mic(self, save: bool = True, announce: bool = True):
         ok, msg = self._restore_default_mic()
-        self._default_mic_enabled = False
-        self._default_mic_prev = {}
-        self._default_mic_name = ""
+        self._auto_default_mic = False
+        if ok:
+            self._default_mic_enabled = False
+            self._default_mic_prev = {}
+            self._default_mic_name = ""
         if save:
             self._save_config()
         if announce:
-            self._set_status(msg, "info" if ok else "warn", timeout=4500)
+            self._set_status(msg, "info" if ok else "warn", timeout=5500)
+        if hasattr(self, "mixer_panel"):
+            self.mixer_panel.sync_auto_default_mic(self._auto_default_mic)
+            self.mixer_panel.refresh_default_mic_state()
         return ok, msg
+
+    def _on_mixer_auto_default_toggled(self, checked: bool):
+        if bool(checked) == bool(self._auto_default_mic) and not self._default_mic_enabled:
+            self.mixer_panel.sync_auto_default_mic(self._auto_default_mic)
+            return
+        if checked:
+            if not self._path_ok_for_default_mic():
+                # Тракт ещё не готов — просто запоминаем настройку, применим,
+                # когда выход и микрофон будут открыты.
+                self._auto_default_mic = True
+                self._save_config()
+                self.mixer_panel.refresh_default_mic_state()
+                self.mixer_panel.sync_auto_default_mic(True)
+                self._set_status(
+                    "Автопереключение микрофона Windows включено — применится, когда выход и микрофон будут готовы.",
+                    "info", timeout=4500,
+                )
+                return
+            self._enable_default_mic(save=True, announce=True)
+        else:
+            self._disable_default_mic(save=True, announce=True)
+
+    def _restore_default_mic_manual(self):
+        ok, msg = self._restore_default_mic()
+        self._set_status(msg, "ok" if ok else "warn", timeout=7000)
+        self._save_config()
+        return ok, msg
+
+    def _discard_device_session(self):
+        if self._device_session is None:
+            return
+        msg = self._device_session.discard()
+        self._default_mic_prev = {}
+        self._default_mic_enabled = False
+        self._legacy_default_mic_prev = {}
+        self._set_status(msg + " Устройства Windows не изменялись.", "info", timeout=4500)
+        self._save_config()
+        self.mixer_panel.refresh_default_mic_state()
 
     # ------------------------------------------------------------------
     # Строка состояния
@@ -2632,14 +4871,16 @@ class MainWindow(QMainWindow):
             return ("Устройство вывода не выбрано.", "warn")
         if d["virtual"]:
             mic = _expected_mic_name(d["name"])
+            mixer_on = bool(self._mixer_cfg.get("enabled", True) and self._mic_device_name)
+            lead = "Голос и звуки идут в" if mixer_on else "Звук идёт в"
             if mic:
                 return (
-                    f"Звук идёт в «{_short_device_name(d['name'])}». "
+                    f"{lead} «{_short_device_name(d['name'])}». "
                     f"В игре или чате выберите микрофон «{mic}».",
                     "ok",
                 )
             return (
-                f"Звук идёт в «{d['name']}». В игре или чате выберите микрофон этого виртуального кабеля.",
+                f"{lead} «{d['name']}». В игре или чате выберите микрофон этого виртуального кабеля.",
                 "ok",
             )
         if any(x["virtual"] for x in self.devices):
@@ -2664,13 +4905,6 @@ class MainWindow(QMainWindow):
             return
         text, kind = self._default_status()
         self._set_status(text, kind, timeout=None)
-
-    # ------------------------------------------------------------------
-    # Громкость
-    # ------------------------------------------------------------------
-    def _on_volume_changed(self, value: int):
-        self.volume_label.setText(f"{int(value)}%")
-        self.engine.set_gain(max(0.0, min(1.0, value / 100.0)))
 
     # ------------------------------------------------------------------
     # Рейдж-режим: звук неестественно громкий (усиление + клиппинг)
@@ -3309,13 +5543,45 @@ class MainWindow(QMainWindow):
 
     def _load_settings(self):
         cfg = {}
+        raw_text = None
         try:
             with open(CONFIG_PATH, "r", encoding="utf-8") as fh:
-                cfg = json.load(fh)
+                raw_text = fh.read()
+            cfg = json.loads(raw_text)
+            if not isinstance(cfg, dict):
+                raise ValueError("корень файла настроек должен быть объектом JSON")
+        except FileNotFoundError:
+            cfg = {}
+        except Exception as exc:
+            # Файл настроек повреждён: сохраняем исходник в резервную копию,
+            # показываем понятное сообщение и работаем со значениями по умолчанию,
+            # не перезаписывая оригинал до первого сохранения.
+            cfg = {}
+            self._config_load_error = _short_error(exc, 200)
+            try:
+                stamp = time.strftime("%Y%m%d-%H%M%S")
+                backup = CONFIG_PATH + f".corrupt-{stamp}.bak"
+                if os.path.isfile(CONFIG_PATH):
+                    shutil.copy2(CONFIG_PATH, backup)
+                    self._config_backup_name = os.path.basename(backup)
+            except Exception:
+                pass
+
+        try:
+            version = int(cfg.get("version", 1))
         except Exception:
-            cfg = {}
-        if not isinstance(cfg, dict):
-            cfg = {}
+            version = 1
+        if version < CONFIG_VERSION:
+            self._migrated_from_version = version
+            # Резервная копия старой конфигурации перед первой записью нового формата.
+            try:
+                if os.path.isfile(CONFIG_PATH) and not self._config_load_error:
+                    backup = f"{CONFIG_PATH}.bak-v{version}"
+                    if not os.path.exists(backup):
+                        shutil.copy2(CONFIG_PATH, backup)
+                        self._config_backup_name = backup
+            except Exception:
+                pass
 
         # Тема оформления и одноразовое предложение зимней темы (обновление 1.1.0).
         theme = cfg.get("theme")
@@ -3325,10 +5591,6 @@ class MainWindow(QMainWindow):
         dev = cfg.get("device")
         self._current_device_name = dev if isinstance(dev, str) and dev else None
 
-        try:
-            version = int(cfg.get("version", 1))
-        except Exception:
-            version = 1
         try:
             vol_num = float(cfg.get("volume", 90))
         except Exception:
@@ -3353,15 +5615,36 @@ class MainWindow(QMainWindow):
         if isinstance(last_dir, str) and os.path.isdir(last_dir):
             self._last_dir = last_dir
 
-        self._default_mic_enabled = bool(cfg.get("default_mic", False))
-        self._default_mic_prev = {}
-        prev = cfg.get("default_mic_prev")
-        if isinstance(prev, dict):
+        # Старые поля 1.0–1.1: прежний микрофон Windows (для миграции сессии).
+        legacy_prev = {}
+        old_prev = cfg.get("default_mic_prev")
+        if isinstance(old_prev, dict):
             for key in ("console", "comms"):
-                val = prev.get(key)
+                val = old_prev.get(key)
                 if isinstance(val, str) and val:
-                    self._default_mic_prev[key] = val
+                    legacy_prev[key] = val
+        self._legacy_default_mic_prev = legacy_prev
+        self._default_mic_prev = dict(legacy_prev)
         self._default_mic_name = ""
+
+        # Микшер (новое в 1.2.0). Для старых конфигураций автопереключение
+        # микрофона Windows по умолчанию включается по требованию версии 1.2.0;
+        # для конфигураций v4 берётся сохранённый выбор пользователя.
+        raw_mixer = cfg.get("mixer")
+        if version >= CONFIG_VERSION:
+            top_default = cfg.get("default_mic")
+            default_auto = bool(top_default) if isinstance(top_default, bool) else True
+            self._mixer_cfg = normalize_mixer_config(raw_mixer, default_auto=default_auto)
+            if isinstance(raw_mixer, dict) and "auto_default_mic" in raw_mixer:
+                self._auto_default_mic = bool(self._mixer_cfg["auto_default_mic"])
+            else:
+                self._auto_default_mic = default_auto
+        else:
+            self._mixer_cfg = normalize_mixer_config(raw_mixer, default_auto=True)
+            self._auto_default_mic = True
+        self._mixer_cfg["auto_default_mic"] = bool(self._auto_default_mic)
+        self._default_mic_enabled = bool(self._auto_default_mic)
+        self._mic_device_name = self._mixer_cfg.get("mic_device")
 
         pads_cfg = cfg.get("pads")
         if isinstance(pads_cfg, list):
@@ -3398,18 +5681,38 @@ class MainWindow(QMainWindow):
 
         # Применяем сохранённую тему (для старого pads.json без "theme" — тёмная).
         self._apply_theme(self._theme_mode, save=False)
+        # Настройки микшера — в виджеты (без сигналов) и в движок.
+        if hasattr(self, "mixer_panel"):
+            self.mixer_panel.set_config(self._mixer_cfg)
+            self.mixer_panel.sync_auto_default_mic(self._auto_default_mic)
+            self.mixer_panel.refresh_default_mic_state()
+        self._push_mixer_config()
 
     def _save_config(self):
+        try:
+            mixer_cfg = self.mixer_panel.get_config() if hasattr(self, "mixer_panel") else dict(self._mixer_cfg)
+        except Exception:
+            mixer_cfg = dict(self._mixer_cfg)
+        mixer_cfg["auto_default_mic"] = bool(self._auto_default_mic)
+        mixer_cfg["mic_device"] = self._mic_device_name
+        self._mixer_cfg = normalize_mixer_config(mixer_cfg, default_auto=self._auto_default_mic)
+        self._mixer_cfg["auto_default_mic"] = bool(self._auto_default_mic)
+        prev_summary = {}
+        if self._device_session is not None and self._device_session.has_session():
+            prev_summary = self._device_session.previous_summary()
+        elif isinstance(self._default_mic_prev, dict):
+            prev_summary = dict(self._default_mic_prev)
         cfg = {
-            "version": 3,
+            "version": CONFIG_VERSION,
             "theme": self._theme_mode,
             "winter_promo_seen": bool(getattr(self, "_winter_promo_seen", True)),
             "device": self._current_device_name,
             "volume": int(self.volume_slider.value()),
             "rage": bool(self._rage_mode),
             "last_dir": self._last_dir,
-            "default_mic": bool(self._default_mic_enabled),
-            "default_mic_prev": dict(self._default_mic_prev) if self._default_mic_prev else {},
+            "default_mic": bool(self._auto_default_mic),
+            "default_mic_prev": prev_summary,
+            "mixer": self._mixer_cfg,
             "pads": [],
         }
         for pad in self.pads:
@@ -3424,6 +5727,7 @@ class MainWindow(QMainWindow):
                 })
         tmp = CONFIG_PATH + ".tmp"
         try:
+            os.makedirs(APP_DIR, exist_ok=True)
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(cfg, fh, ensure_ascii=False, indent=2)
             os.replace(tmp, CONFIG_PATH)
@@ -3434,13 +5738,61 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
 
+    def _show_config_load_error(self):
+        backup = self._config_backup_name or "резервная копия не создана"
+        text = (
+            "Не удалось прочитать файл настроек pads.json:\n"
+            f"{self._config_load_error}\n\n"
+            "LoudPad запущен со значениями по умолчанию. Исходный файл не удалён: "
+            f"резервная копия — {backup}.\n"
+            f"Папка настроек: {APP_DIR}"
+        )
+        self._set_status(
+            "Файл настроек pads.json повреждён — загружены значения по умолчанию, "
+            f"резервная копия: {backup}.",
+            "error", timeout=None,
+        )
+        if os.environ.get("LOUDPAD_NO_DIALOGS"):
+            return
+        try:
+            QMessageBox.warning(self, f"{APP_NAME} — ошибка конфигурации", text)
+        except Exception:
+            pass
+
     def closeEvent(self, event):
+        try:
+            if hasattr(self, "_save_timer"):
+                self._save_timer.stop()
+            if hasattr(self, "_health_timer"):
+                self._health_timer.stop()
+        except Exception:
+            pass
         self._save_config()
-        if self._default_mic_enabled:
+        if self._device_session is not None and self._device_session.has_session():
+            restore_ok, restore_msg = True, ""
             try:
-                self._restore_default_mic()
-            except Exception:
-                pass
+                restore_ok, restore_msg = self._restore_default_mic()
+            except Exception as exc:
+                restore_ok, restore_msg = False, _short_error(exc)
+            if not restore_ok and not os.environ.get("LOUDPAD_NO_DIALOGS"):
+                # Не закрываем окно молча, если прежний микрофон Windows вернуть
+                # не удалось (устройство отключено): показываем понятное
+                # предупреждение. Сессия остаётся на диске для ручного восстановления.
+                try:
+                    QMessageBox.warning(
+                        self,
+                        f"{APP_NAME} — микрофон Windows не восстановлен",
+                        (restore_msg or "Не удалось вернуть прежний микрофон Windows.")
+                        + "\n\nСохранённая сессия оставлена. Подключите прежний микрофон и при следующем "
+                          "запуске LoudPad восстановит его автоматически, либо нажмите «Вернуть прежний "
+                          "микрофон Windows» на вкладке «Микшер».",
+                    )
+                except Exception:
+                    pass
+        try:
+            self.mixer_panel.shutdown()
+        except Exception:
+            pass
         self._timer.stop()
         self._status_timer.stop()
         self._unregister_global()
@@ -3454,7 +5806,6 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         event.accept()
-
 
 class SettingsDialog(QDialog):
     """Окно настроек: тема оформления, автор, горячие клавиши всех слотов."""
@@ -3585,7 +5936,7 @@ class SettingsDialog(QDialog):
         self.default_mic_check.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.default_mic_check.setCursor(Qt.CursorShape.PointingHandCursor)
         self._syncing_default = True
-        self.default_mic_check.setChecked(bool(main_window._default_mic_enabled))
+        self.default_mic_check.setChecked(bool(getattr(main_window, "_auto_default_mic", False)))
         self._syncing_default = False
         self.default_mic_check.toggled.connect(self._on_default_mic_toggled)
         mic_layout.addWidget(self.default_mic_check)
@@ -3735,14 +6086,15 @@ class SettingsDialog(QDialog):
     # ---- микрофон Windows по умолчанию ----
     def _refresh_default_mic_desc(self):
         eid, mic_name = self.main._virtual_mic_target()
-        active = bool(self.main._default_mic_enabled)
+        active = bool(getattr(self.main, "_auto_default_mic", False))
         checked = self.default_mic_check.isChecked()
         if active or checked:
             name = mic_name or self.main._default_mic_name or "виртуальный кабель"
             self.default_mic_desc.setText(
-                f"Сейчас микрофон Windows по умолчанию — «{name}». Игры и программы, где нельзя выбрать "
-                "микрофон (или выбрано «По умолчанию»), будут слышать звуки из LoudPad. "
-                "При выходе из LoudPad прежний микрофон восстанавливается."
+                f"Микрофон Windows по умолчанию — «{name}» (роли: обычное, мультимедиа, связь). "
+                "При запуске LoudPad сохраняет исходные устройства и переключает запись на виртуальный "
+                "кабель, а при выходе возвращает прежние. Если во время работы вы вручную сменили "
+                "микрофон в Windows, LoudPad не будет перезаписывать ваш выбор."
             )
         elif not eid:
             self.default_mic_desc.setText(
@@ -3750,9 +6102,9 @@ class SettingsDialog(QDialog):
             )
         else:
             self.default_mic_desc.setText(
-                f"Если включить, микрофоном Windows по умолчанию станет «{mic_name}». Это нужно для игр, "
-                "в которых нет настройки микрофона: они берут системный микрофон по умолчанию. "
-                "При выходе из LoudPad прежний микрофон восстанавливается."
+                f"Если включить, микрофоном Windows по умолчанию (обычное, мультимедиа, связь) станет «{mic_name}». "
+                "Это нужно для игр без настройки микрофона: они берут системный микрофон по умолчанию. "
+                "При выходе из LoudPad прежние устройства восстанавливаются."
             )
         self.default_mic_check.setEnabled(bool(eid) or checked)
 

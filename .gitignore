@@ -6,6 +6,9 @@ __pycache__/
 # Локальные данные LoudPad при запуске из исходников
 /pads.json
 /pads.json.tmp
+/pads.json.bak-v*
+/pads.json.corrupt-*.bak
+/device_session.json
 /sounds/*
 !/sounds/.gitkeep
 

@@ -1,11 +1,12 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller-спецификация LoudPad (onedir + встроенный ffmpeg)."""
+"""PyInstaller-спецификация LoudPad 1.2.0 (onedir + встроенный ffmpeg + RNNoise)."""
 
 import os
 
 ROOT = os.path.abspath(os.path.join(SPECPATH, ".."))
 ASSETS = os.path.join(SPECPATH, "assets")
 FFMPEG_DIR = os.path.join(SPECPATH, "ffmpeg")
+RNNOISE_DIR = os.path.join(ROOT, "rnnoise")
 
 # Для обычной сборки exe требует права администратора (как start.bat):
 # так глобальные горячие клавиши работают и в играх, запущенных от админа,
@@ -20,12 +21,36 @@ for name in ("ffmpeg.exe", "LICENSE.txt", "README.txt"):
         raise SystemExit(f"Не найден обязательный файл: {path}")
     datas.append((path, "ffmpeg"))
 
+# RNNoise (BSD-3-Clause): нативная библиотека и тексты лицензий кладутся в
+# _internal\rnnoise\. Приложение ищет её через sys._MEIPASS/rnnoise/rnnoise.dll.
+# Если файл отсутствует, LoudPad 1.2.0 автоматически использует встроенное
+# спектральное шумоподавление (см. loudpad_audio/rnnoise.py).
+if os.path.isfile(os.path.join(RNNOISE_DIR, "rnnoise.dll")):
+    datas.append((RNNOISE_DIR, "rnnoise"))
+else:
+    print("WARNING: rnnoise/rnnoise.dll не найден — сборка пойдёт без RNNoise (только спектральное ШП)")
+
+# Пакет микшера импортируется из loudpad.py; перечисляем явно, чтобы
+# PyInstaller гарантированно включил все модули (в т. ч. загружаемые косвенно).
+hiddenimports = [
+    "loudpad_audio",
+    "loudpad_audio.buffers",
+    "loudpad_audio.capture",
+    "loudpad_audio.config",
+    "loudpad_audio.device_manager",
+    "loudpad_audio.dsp",
+    "loudpad_audio.mixer",
+    "loudpad_audio.monitor",
+    "loudpad_audio.rnnoise",
+    "loudpad_audio.voice",
+]
+
 a = Analysis(
     [os.path.join(ROOT, "loudpad.py")],
     pathex=[ROOT],
     binaries=[],
     datas=datas,
-    hiddenimports=[],
+    hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

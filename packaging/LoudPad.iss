@@ -1,15 +1,15 @@
 ﻿; Inno Setup 6 script for LoudPad
-; Сборка: ISCC.exe /DAppVersion=1.1.0 LoudPad.iss
+; Сборка: ISCC.exe /DAppVersion=1.2.0 LoudPad.iss
 
 #define MyAppName "LoudPad"
 #ifndef AppVersion
-  #define AppVersion "1.1.0"
+  #define AppVersion "1.2.0"
 #endif
 #define MyAppPublisher "vwagq"
 #define MyAppURL "https://github.com/vwagq/loudpad"
 #define MyAppExeName "LoudPad.exe"
 ; AppId НЕ менять: тот же идентификатор, что в 1.0.0, благодаря чему установщик
-; 1.1.0 ставится поверх прошлой версии как обычное обновление.
+; 1.2.0 ставится поверх прошлых версий как обычное обновление.
 #define MyAppId "{{6D7E0E0A-3B1E-4F4C-9E0C-2B8A4C1D5F77}"
 
 [Setup]
@@ -21,7 +21,7 @@ AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}
 AppUpdatesURL={#MyAppURL}/releases
-AppComments=Звуковая панель: звуки в микрофон для игр, Discord и Telegram
+AppComments=Звуковая панель и аудиомикшер: голос гарнитуры и звуки в один виртуальный микрофон
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
@@ -58,7 +58,7 @@ Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: checkedonce
 
 [Files]
-; Основная программа: exe + _internal (PyQt6, Python, numpy, sounddevice, soundfile, ffmpeg)
+; Основная программа: exe + _internal (PyQt6, Python, numpy, scipy, sounddevice, soundfile, ffmpeg, rnnoise)
 Source: "..\dist\LoudPad\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; Официальный пакет VB-CABLE Driver Pack 45 — кладём БЕЗ ИЗМЕНЕНИЙ, как отдельную программу.
 ; Драйвер устанавливается только через собственный установщик VB-Audio (ярлык в меню «Пуск»

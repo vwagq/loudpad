@@ -7,7 +7,7 @@ Signature="$WINDOWS NT$"
 Class=MEDIA
 ClassGUID={4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider=%ManufacturerName%
-DriverVer = 10/07/2024,3.3.1.7
+DriverVer = 10/31/2026,3.5.2.0
 CatalogFile=vbaudio_cable64_win10.cat
 PnpLockdown=1
 

@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller-спецификация LoudPad 1.2.0 (onedir + встроенный ffmpeg + RNNoise)."""
+"""PyInstaller-спецификация LoudPad 1.2.1 (onedir + встроенный ffmpeg + RNNoise)."""
 
 import os
 
@@ -23,7 +23,7 @@ for name in ("ffmpeg.exe", "LICENSE.txt", "README.txt"):
 
 # RNNoise (BSD-3-Clause): нативная библиотека и тексты лицензий кладутся в
 # _internal\rnnoise\. Приложение ищет её через sys._MEIPASS/rnnoise/rnnoise.dll.
-# Если файл отсутствует, LoudPad 1.2.0 автоматически использует встроенное
+# Если файл отсутствует, LoudPad 1.2.1 автоматически использует встроенное
 # спектральное шумоподавление (см. loudpad_audio/rnnoise.py).
 if os.path.isfile(os.path.join(RNNOISE_DIR, "rnnoise.dll")):
     datas.append((RNNOISE_DIR, "rnnoise"))

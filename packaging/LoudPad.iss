@@ -1,15 +1,15 @@
 ﻿; Inno Setup 6 script for LoudPad
-; Сборка: ISCC.exe /DAppVersion=1.2.0 LoudPad.iss
+; Сборка: ISCC.exe /DAppVersion=1.2.1 LoudPad.iss
 
 #define MyAppName "LoudPad"
 #ifndef AppVersion
-  #define AppVersion "1.2.0"
+  #define AppVersion "1.2.1"
 #endif
 #define MyAppPublisher "vwagq"
 #define MyAppURL "https://github.com/vwagq/loudpad"
 #define MyAppExeName "LoudPad.exe"
 ; AppId НЕ менять: тот же идентификатор, что в 1.0.0, благодаря чему установщик
-; 1.2.0 ставится поверх прошлых версий как обычное обновление.
+; 1.2.1 ставится поверх прошлых версий (1.0.0–1.2.0) как обычное обновление.
 #define MyAppId "{{6D7E0E0A-3B1E-4F4C-9E0C-2B8A4C1D5F77}"
 
 [Setup]
@@ -60,7 +60,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 [Files]
 ; Основная программа: exe + _internal (PyQt6, Python, numpy, scipy, sounddevice, soundfile, ffmpeg, rnnoise)
 Source: "..\dist\LoudPad\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
-; Официальный пакет VB-CABLE Driver Pack 45 — кладём БЕЗ ИЗМЕНЕНИЙ, как отдельную программу.
+; Официальный пакет VB-CABLE Driver Pack 46 — кладём БЕЗ ИЗМЕНЕНИЙ, как отдельную программу.
 ; Драйвер устанавливается только через собственный установщик VB-Audio (ярлык в меню «Пуск»
 ; или галочка на последней странице мастера). Тихая/автоматическая установка не выполняется.
 Source: "..\vbcable\*"; DestDir: "{app}\vbcable"; Flags: ignoreversion recursesubdirs createallsubdirs

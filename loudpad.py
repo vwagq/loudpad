@@ -101,7 +101,7 @@ from loudpad_audio.voice import VoiceChain
 # --------------------------------------------------------------------------
 
 APP_NAME = "LoudPad"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 CONFIG_VERSION = 4
 
 

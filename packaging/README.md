@@ -2,7 +2,7 @@
 
 Здесь лежит всё для сборки автономного Windows-установщика. Пользователю не
 нужны Python, ffmpeg, Visual C++ Redistributable или виртуальная машина: он
-запускает один `LoudPad-Setup-1.2.0.exe`.
+запускает один `LoudPad-Setup-1.2.1.exe`.
 
 ## Быстрая сборка
 
@@ -21,12 +21,12 @@ powershell -ExecutionPolicy Bypass -File packaging\build.ps1
 3. сгенерирует иконку и картинки мастера (`make_assets.py`);
 4. соберёт `dist\LoudPad\LoudPad.exe` через PyInstaller (вместе с пакетом
    `loudpad_audio\` и `rnnoise\rnnoise.dll`);
-5. соберёт `dist\LoudPad-Setup-1.2.0.exe` через Inno Setup 6;
-6. упакует портативную сборку `dist\LoudPad-1.2.0-portable.zip`
+5. соберёт `dist\LoudPad-Setup-1.2.1.exe` через Inno Setup 6;
+6. упакует портативную сборку `dist\LoudPad-1.2.1-portable.zip`
    (`LoudPad\`, `vbcable\`, `README.md`, `CHANGELOG.md`).
 
-Готовые файлы: **`dist\LoudPad-Setup-1.2.0.exe`** и
-**`dist\LoudPad-1.2.0-portable.zip`**. Они публикуются в
+Готовые файлы: **`dist\LoudPad-Setup-1.2.1.exe`** и
+**`dist\LoudPad-1.2.1-portable.zip`**. Они публикуются в
 [GitHub Releases](https://github.com/vwagq/loudpad/releases/latest); в git
 большие бинарники (`dist\`, `ffmpeg.exe`) не входят.
 
@@ -58,7 +58,9 @@ powershell -ExecutionPolicy Bypass -File packaging\build.ps1
   `ffmpeg.exe` в `_internal\ffmpeg`, затем в системе. Поэтому M4A/AAC/WMA
   работают на чистой машине без установленного ffmpeg. В установщик входят
   `LICENSE.txt` и `README.txt` ffmpeg (GPL/LGPL-условия сборки Gyan.dev).
-- **VB-CABLE.** Официальный пакет `vbcable\` (Driver Pack 45) кладётся в
+- **VB-CABLE.** Официальный пакет `vbcable\` (Driver Pack 46, NOV 2026;
+  `VBCABLE_Driver_Pack46.zip`, SHA-256
+  `BC44E8974191A5A2427D6C979E2DAB08DBB09925F3F435DFA2F0BA3E45B6EB90`) кладётся в
   `{app}\vbcable` без изменений. Его лицензия разрешает распространение пакета
   «as is», но запрещает встраивать установку драйвера в чужой установщик без
   согласия автора. Поэтому LoudPad не ставит драйвер в тихом режиме: на
@@ -70,13 +72,13 @@ powershell -ExecutionPolicy Bypass -File packaging\build.ps1
   `%LOCALAPPDATA%\LoudPad` — звуки и настройки (включая выбранную тему
   оформления) переживают обновление и удаление.
 - **Обновление поверх прошлых версий.** `AppId` в `LoudPad.iss` не менялся
-  (`{{6D7E0E0A-3B1E-4F4C-9E0C-2B8A4C1D5F77}}`), поэтому установщик 1.2.0
-  ставится поверх 1.0.0 / 1.1.0 как обновление: `CloseApplications=yes`
+  (`{{6D7E0E0A-3B1E-4F4C-9E0C-2B8A4C1D5F77}}`), поэтому установщик 1.2.1
+  ставится поверх 1.0.0–1.2.0 как обновление: `CloseApplications=yes`
   закрывает запущенный LoudPad, файлы перезаписываются с `ignoreversion`, ярлыки
   и данные пользователя сохраняются. На чистой машине установка проходит так же.
-  Формат `pads.json` — 4 (добавлен раздел `"mixer"`); при первом запуске
-  1.2.0 старые настройки мигрируют автоматически, перед миграцией создаётся
-  резервная копия `pads.json.bak-vN`.
+  Формат `pads.json` — 4 (раздел `"mixer"`); при первом запуске 1.2.1 старые
+  настройки версий 2 и 3 мигрируют автоматически, перед миграцией создаётся
+  резервная копия `pads.json.bak-vN` (из 1.2.0 миграция не требуется).
 - **Темы оформления.** Палитры `dark` / `light` / `winter` и QSS находятся в
   начале блока «Оформление» в `loudpad.py`; режим `system` определяет тему
   Windows через реестр (`AppsUseLightTheme`). Тема хранится в `pads.json`
@@ -93,14 +95,15 @@ powershell -ExecutionPolicy Bypass -File packaging\build.ps1
 
 ## Версия
 
-Сейчас версия `1.2.0` (микшер: голос микрофона + звуки слотов в виртуальный
-микрофон, обработка голоса, RNNoise, мониторинг, автопереключение микрофона
-Windows). При её изменении обновите:
+Сейчас версия `1.2.1` (обновлён встроенный пакет VB-CABLE до Driver Pack 46;
+микшер: голос микрофона + звуки слотов в виртуальный микрофон, обработка голоса,
+RNNoise, мониторинг, автопереключение микрофона Windows). При её изменении
+обновите:
 
 - `APP_VERSION` в `loudpad.py`;
 - `filevers`, `prodvers`, `FileVersion`, `ProductVersion` в `version_info.txt`;
 - значение по умолчанию `AppVersion` в `LoudPad.iss`;
-- `-Version` в вызове `build.ps1` (или аргумент `-Version 1.2.1`);
+- `-Version` в вызове `build.ps1` (или аргумент `-Version 1.2.2`);
 - упоминания версии в `README.md`, `CHANGELOG.md` и `packaging/README.md`.
 
 ## Проверка сборки
@@ -110,11 +113,12 @@ Windows). При её изменении обновите:
 1. `python -m unittest discover -s tests` — все тесты проходят;
 2. `python -m PyInstaller ... packaging\loudpad.spec` завершился без ошибок;
    в `dist\LoudPad\_internal\rnnoise\` есть `rnnoise.dll`, `COPYING`, `README.txt`;
-3. `ISCC.exe /DAppVersion=1.2.0 packaging\LoudPad.iss` завершился без ошибок;
+3. `ISCC.exe /DAppVersion=1.2.1 packaging\LoudPad.iss` завершился без ошибок;
 4. установка без прав администратора:
-   `LoudPad-Setup-1.2.0.exe /CURRENTUSER /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="<временная папка>"`;
+   `LoudPad-Setup-1.2.1.exe /CURRENTUSER /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="<временная папка>"`;
 5. в установленной папке есть `LoudPad.exe`, `_internal\ffmpeg\ffmpeg.exe`,
    `_internal\rnnoise\rnnoise.dll`, `_internal\scipy\`, `vbcable\VBCABLE_Setup_x64.exe`,
+   `vbcable\VBCABLE_Driver_Pack46.zip` (SHA-256 `BC44E8974191A5A2427D6C979E2DAB08DBB09925F3F435DFA2F0BA3E45B6EB90`),
    `README.md`;
 6. запуск установленного `LoudPad.exe`: окно открывается (вкладки «Звуковая
    панель» и «Микшер»), выбирается виртуальный кабель, слоты и настройки
@@ -136,7 +140,7 @@ Windows). При её изменении обновите:
     зимняя тема показывает снег и сугробы; при первом запуске один раз
     появляется предложение зимней темы; кнопка «Профиль на GitHub ↗» открывает
     <https://github.com/vwagq>;
-11. обновление поверх установленной 1.1.0: запуск `LoudPad-Setup-1.2.0.exe`
+11. обновление поверх установленной 1.1.0 (или 1.2.0): запуск `LoudPad-Setup-1.2.1.exe`
     заменяет файлы, сохраняя `%LOCALAPPDATA%\LoudPad`; при первом запуске
     создаётся `pads.json.bak-v3` и настройки слотов сохраняются;
 12. удаление через `unins000.exe /VERYSILENT`: папка программы и ярлыки удалены,
